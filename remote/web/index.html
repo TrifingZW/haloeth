@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>Haloeth 远程</title>
 <style>
   :root {
@@ -31,16 +32,16 @@
     align-items: center;
     gap: 8px;
     padding: 10px 12px;
-    border-bottom: 1px solid var(--border);
+    border-bottom: 2px solid var(--border);
     flex-wrap: wrap;
   }
   header strong { font-size: 15px; }
   #status { color: var(--muted); font-size: 13px; }
   #usage { margin-left: auto; color: var(--muted); font-size: 12px; }
-  #sessions {
+  #sessions, #pair-token {
     background: var(--panel);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 2px solid var(--border);
     border-radius: 8px;
     padding: 4px 6px;
     max-width: 46vw;
@@ -59,7 +60,7 @@
   .notice { color: var(--muted); font-size: 13px; }
   .error { color: var(--danger); font-size: 13px; }
   .card {
-    border: 1px solid var(--border);
+    border: 2px solid var(--border);
     border-radius: 10px;
     padding: 8px 10px;
     font-size: 13px;
@@ -74,7 +75,7 @@
   .approval button {
     background: #2a2b31;
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 2px solid var(--border);
     border-radius: 8px;
     padding: 6px 10px;
     font-size: 13px;
@@ -86,7 +87,7 @@
     display: flex;
     gap: 8px;
     padding: 10px 12px;
-    border-top: 1px solid var(--border);
+    border-top: 2px solid var(--border);
     align-items: flex-end;
     flex-wrap: wrap;
   }
@@ -98,7 +99,7 @@
     max-height: 30vh;
     background: var(--panel);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 2px solid var(--border);
     border-radius: 8px;
     padding: 10px;
     font: inherit;
@@ -112,23 +113,29 @@
     font: inherit;
     font-weight: 600;
   }
-  footer button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); font-weight: 400; }
-  footer button:disabled { opacity: .5; }
+  footer button.ghost { background: transparent; color: var(--muted); border: 2px solid var(--border); font-weight: 400; }
+  button:disabled { opacity: .5; }
+  #draft-note:not(:empty) { width: 100%; color: var(--muted); }
 </style>
 </head>
 <body>
 <header>
   <strong id="title">Haloeth 远程</strong>
-  <span id="status">未连接</span>
-  <select id="sessions" aria-label="会话"></select>
+  <span id="status" role="status">未连接</span>
+  <form id="pairing" hidden></form>
+    <input id="pair-token" type="password" placeholder="设备令牌" aria-label="设备令牌" autocomplete="off" required>
+    <button type="submit">配对</button>
+  </form>
+  <select id="sessions" aria-label="会话" disabled></select>
   <span id="usage"></span>
 </header>
 <main id="transcript"></main>
 <footer>
   <textarea id="input" placeholder="描述你要完成的任务…（Enter 发送，Shift+Enter 换行）"></textarea>
-  <button id="send">发送</button>
-  <button id="cancel" class="ghost">停止</button>
-  <button id="new-session" class="ghost">新会话</button>
+  <button id="send" disabled>发送</button>
+  <button id="cancel" class="ghost" disabled>停止</button>
+  <button id="new-session" class="ghost" disabled>新会话</button>
+  <small id="draft-note" role="status"></small>
 </footer>
 <script>
 (() => {
@@ -148,7 +155,8 @@
   const state = {
     ws: null, nextId: 0, cursor: -1, pending: new Map(),
     token: null, streaming: null, thinking: null,
-    activities: new Map(), approvals: new Map(), closing: false,
+    activities: new Map(), imageUrls: [], activeSession: null,
+    ready: false, sending: false, retryDelay: 1000,
   };
 
   const transcript = document.getElementById('transcript');
@@ -158,6 +166,12 @@
   const sessionsEl = document.getElementById('sessions');
   const input = document.getElementById('input');
   const sendButton = document.getElementById('send');
+  const cancelButton = document.getElementById('cancel');
+  const newButton = document.getElementById('new-session');
+  const pairing = document.getElementById('pairing');
+  const tokenInput = document.getElementById('pair-token');
+  const draftNote = document.getElementById('draft-note');
+  let composing = false;
 
   function setStatus(text) { statusEl.textContent = text; }
   function append(className, text) {
@@ -168,54 +182,65 @@
     transcript.scrollTop = transcript.scrollHeight;
     return el;
   }
-  function notice(text) { append('notice', text); }
   function failure(text) { append('error', text); }
+
+  function setReady(ready) {
+    state.ready = ready;
+    sendButton.disabled = !ready || state.sending;
+    sessionsEl.disabled = cancelButton.disabled = newButton.disabled = !ready;
+    for (const button of transcript.querySelectorAll('.actions button')) button.disabled = !ready;
+  }
 
   function request(op, params) {
     return new Promise((resolve, reject) => {
-      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      if (state.ws?.readyState !== WebSocket.OPEN || (!state.ready && op !== 'hello')) {
         reject({ code: 'closed', message: '连接已关闭' });
         return;
       }
       const id = ++state.nextId;
       state.pending.set(id, { resolve, reject });
-      state.ws.send(JSON.stringify({ v: 1, id, op, params: params || {} }));
+      try {
+        state.ws.send(JSON.stringify({ v: 1, id, op, params: params || {} }));
+      } catch {
+        state.pending.delete(id);
+        reject({ code: 'closed', message: '连接无法发送请求' });
+      }
     });
   }
 
   function connect() {
-    const token = new URLSearchParams(location.search).get('token')
-      || sessionStorage.getItem('haloeth-token')
-      || window.prompt('输入配对令牌');
-    if (!token) { setStatus('未提供令牌'); return; }
-    state.token = token;
-    sessionStorage.setItem('haloeth-token', token);
-
+    if (state.ws || !state.token) return;
+    pairing.hidden = true;
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${scheme}://${location.host}/v1`);
     state.ws = ws;
+    // 新的 hello 会收到全量快照；服务重启后的水位可能比上一条连接低。
+    state.cursor = -1;
+    let closeStatus = '连接断开';
     setStatus('连接中…');
 
     ws.onopen = async () => {
       setStatus('鉴权中…');
       try {
         const welcome = await request('hello', {
-          token,
-          client: { name: 'haloeth-web', version: '1' },
+          token: state.token, client: { name: 'haloeth-web', version: '1' },
         });
-        titleEl.textContent = welcome.state.title || 'Haloeth 远程';
-        if (welcome.sessions) renderSessions(welcome.sessions);
+        if (state.ws !== ws) return;
+        if (welcome?.protocol !== 1 || !welcome.state) { ws.close(4409); return; }
+        renderSessions(welcome.sessions || []);
         applyState(welcome.state);
-        setStatus('已连接');
-      } catch (error) {
-        setStatus(`鉴权失败：${error.message || error.code}`);
+      } catch {
+        if (state.ws !== ws) return;
+        state.token = null;
         ws.close();
       }
     };
 
     ws.onmessage = (event) => {
       let frame;
-      try { frame = JSON.parse(event.data); } catch { return; }
+      if (state.ws !== ws) return;
+      try { frame = JSON.parse(event.data); } catch { ws.close(4400); return; }
+      if (frame?.v !== 1) { ws.close(4409); return; }
       if (frame.id !== undefined) {
         const entry = state.pending.get(frame.id);
         if (!entry) return;
@@ -224,17 +249,41 @@
         else entry.reject(frame.error || { code: 'internal', message: '未知错误' });
         return;
       }
-      if (typeof frame.seq === 'number' && frame.seq <= state.cursor) return;
-      if (typeof frame.seq === 'number') state.cursor = frame.seq;
+      if (!Number.isSafeInteger(frame.seq) || frame.seq < 0) { ws.close(4400); return; }
+      if (frame.seq <= state.cursor) return;
       handle(frame.op, frame.params || {});
+      state.cursor = frame.seq;
+      if (frame.op === 'transcript.reset' && !state.ready) {
+        state.retryDelay = 1000;
+        setReady(true);
+      } else if (frame.op === 'shutdown') {
+        closeStatus = frame.params?.reason || '服务已停止';
+        setStatus(closeStatus);
+        setReady(false);
+        ws.close();
+      }
     };
 
-    ws.onclose = () => {
-      setStatus(state.closing ? '连接已关闭' : '连接断开');
-      sendButton.disabled = true;
-      input.disabled = true;
+    ws.onclose = ({ code }) => {
+      if (state.ws !== ws) return;
+      state.ws = null;
+      setReady(false);
+      for (const { reject } of state.pending.values()) {
+        reject({ code: 'closed', message: '连接已断开，未收到确认' });
+      }
+      state.pending.clear();
+      if (!state.token || code === 4401 || code === 4403) {
+        state.token = null;
+        pairing.hidden = false;
+        setStatus('鉴权失败，请重新配对');
+      } else if ([4400, 4409, 4413].includes(code)) {
+        setStatus('协议不兼容或帧无效，请检查服务版本后刷新');
+      } else {
+        setStatus(`${closeStatus}，正在等待重连…`);
+        setTimeout(connect, state.retryDelay);
+        state.retryDelay = Math.min(2 * state.retryDelay, 30000);
+      }
     };
-    ws.onerror = () => setStatus('连接错误');
   }
 
   function handle(op, params) {
@@ -256,7 +305,7 @@
       case 'usage.changed': usageEl.textContent = `输入 ${params.total.input} / 输出 ${params.total.output}`; break;
       case 'sessions.changed': renderSessions(params.summaries || []); break;
       case 'state.changed': applyState(params.state); break;
-      case 'shutdown': state.closing = true; setStatus(`服务已停止：${params.reason || ''}`); break;
+
       default: break;
     }
   }
@@ -270,9 +319,10 @@
     if (!s) return;
     titleEl.textContent = s.title || titleEl.textContent;
     setStatus(statusText(s));
-    if (s.selection) titleEl.title = `${s.selection.provider} / ${s.selection.model}`;
+    titleEl.title = s.selection ? `${s.selection.provider} / ${s.selection.model}` : '';
     if (s.usage) usageEl.textContent = `输入 ${s.usage.total.input} / 输出 ${s.usage.total.output}`;
-    if (s.active_session_id) sessionsEl.value = s.active_session_id;
+    state.activeSession = s.active_session_id;
+    sessionsEl.value = state.activeSession;
   }
 
   function renderSessions(summaries) {
@@ -283,6 +333,7 @@
       option.textContent = `${summary.title}（${summary.message_count}）`;
       sessionsEl.appendChild(option);
     }
+    if (state.activeSession) sessionsEl.value = state.activeSession;
   }
 
   function closeStreaming() { state.streaming = null; }
