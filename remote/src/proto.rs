@@ -24,6 +24,8 @@ pub const ASSETS_PATH: &str = "/v1/assets";
 pub const ATTACHMENTS_PATH: &str = "/v1/attachments";
 /// 单文件附件上限。
 pub const ATTACHMENT_LIMIT_BYTES: usize = 20 * 1024 * 1024;
+/// 服务端保留的附件句柄数；一次请求也不能引用更多附件。
+pub(crate) const ATTACHMENT_HANDLE_CAPACITY: usize = 256;
 /// 单帧上限。
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
 /// 鉴权窗口。

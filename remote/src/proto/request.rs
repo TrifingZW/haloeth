@@ -7,7 +7,7 @@ use super::dto::{AccessDto, ApprovalDecisionDto, ApprovalModeDto};
 use super::response::RemoteError;
 
 /// 请求信封：客户端 → 服务端。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RequestFrame {
     /// 协议版本。
     pub v: u8,
@@ -16,12 +16,26 @@ pub struct RequestFrame {
     /// 操作名。
     pub op: String,
     /// 操作参数。
-    #[serde(default)]
+    #[serde(default = "empty_params")]
     pub params: Value,
 }
 
+fn empty_params() -> Value {
+    Value::Object(Default::default())
+}
+
+impl std::fmt::Debug for RequestFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestFrame")
+            .field("v", &self.v)
+            .field("id", &self.id)
+            .field("op", &self.op)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 握手参数；`token` 在携带 `Authorization` 头时可省略。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct HelloParams {
     /// 设备令牌。
     #[serde(default)]
@@ -29,6 +43,12 @@ pub struct HelloParams {
     /// 客户端自述信息。
     #[serde(default)]
     pub client: Option<ClientInfo>,
+}
+
+impl std::fmt::Debug for HelloParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelloParams").field("client", &self.client).finish_non_exhaustive()
+    }
 }
 
 /// 客户端自述信息，仅用于日志。
@@ -131,7 +151,10 @@ pub enum Command {
 impl Command {
     /// 解析请求信封；未知操作与非法参数返回结构化错误。
     pub fn parse(frame: &RequestFrame) -> Result<Self, RemoteError> {
-        let params = frame.params.clone();
+        if !frame.params.is_object() {
+            return Err(RemoteError::invalid_params("params 必须是对象"));
+        }
+        let params = &frame.params;
         match frame.op.as_str() {
             "ping" => Ok(Self::Ping),
             "state.get" => Ok(Self::StateGet),
@@ -159,6 +182,12 @@ impl Command {
                 let text = parsed.text.trim().to_owned();
                 if text.is_empty() {
                     return Err(RemoteError::invalid_params("text 不能为空"));
+                }
+                if parsed.attachments.len() > super::ATTACHMENT_HANDLE_CAPACITY {
+                    return Err(RemoteError::invalid_params("附件标识过多"));
+                }
+                for id in &parsed.attachments {
+                    check_id(id)?;
                 }
                 Ok(Self::MessageSend {
                     text,
@@ -338,8 +367,8 @@ impl Command {
 }
 
 /// 反序列化参数；失败即非法参数。
-fn parse_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RemoteError> {
-    serde_json::from_value(params).map_err(|error| RemoteError::invalid_params(error.to_string()))
+fn parse_params<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, RemoteError> {
+    T::deserialize(params).map_err(|error| RemoteError::invalid_params(error.to_string()))
 }
 
 /// 拒绝空标识符。
