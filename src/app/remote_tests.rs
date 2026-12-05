@@ -478,8 +478,21 @@ async fn remote_message_send_with_attachments_adds_references(cx: &mut TestAppCo
     configure(cx, &haloeth, "local", "secret", &["m"]);
     script_run(cx, &haloeth, vec![final_answer(serde_json::json!("done"))]);
 
-    let dir = std::env::temp_dir().join(format!("haloeth-attachment-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("临时目录");
+    let target = dispatch(cx, &haloeth, remote::Command::AttachmentTarget).expect("附件目录");
+    let dir = std::path::PathBuf::from(target["dir"].as_str().expect("附件目录路径"));
+    let foreign = tempfile::tempdir().expect("其它会话目录");
+    let foreign_file = foreign.path().join("other.txt");
+    std::fs::write(&foreign_file, "其它会话的附件").expect("写入附件");
+    let error = dispatch(
+        cx,
+        &haloeth,
+        remote::Command::MessageSend {
+            text: "跨会话附件".to_owned(),
+            attachments: vec![foreign_file.display().to_string()],
+        },
+    )
+    .expect_err("当前会话不应接受外部附件");
+    assert_eq!(error.code, remote::ErrorCode::InvalidParams);
     let file = dir.join("note.txt");
     std::fs::write(&file, "你好").expect("写入附件");
 

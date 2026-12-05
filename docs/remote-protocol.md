@@ -276,8 +276,8 @@ Content-Type: multipart/form-data；字段 file 为文件内容
 ```
 
 - 接受的类型：常见图片格式，以及不含 NUL 的 UTF-8 文本；其余一律 415。
-- 附件归属当前会话，存储于应用数据目录 `attachments/{session_id}/`，不落入任何已授权目录；该目录随会话获得隐式只读授权（同 Skill 目录模式），写入仍走审批。
-- `message.send` 的可选参数 `attachments: [attachment_id]` 由服务端解析为绝对路径，并把 `[附件] <路径>` 行前置到用户消息文本；模型据此按路径读取。未知标识返回 `invalid_params`。
+- 附件存储在上传时的当前会话目录 `attachments/{session_id}/`。发送时，宿主确认文件仍属于当前会话，再为该目录添加会话级只读授权；写入仍走审批。
+- `message.send` 的可选参数 `attachments: [attachment_id]` 由服务端解析为路径，并把 `[附件] <路径>` 行放在用户消息原文之前。未知、不可读取或不属于当前会话的附件返回 `invalid_params`。
 - 上传是经过鉴权的用户动作，写入目标为应用数据目录，不触发目录授权审批；会话删除时清理其附件。
 
 ## 12. 示例交互流

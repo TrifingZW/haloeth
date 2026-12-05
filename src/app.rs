@@ -988,7 +988,6 @@ impl Haloeth {
                 let dir = crate::remote::attachments_dir(persist).join(&self.active.id);
                 std::fs::create_dir_all(&dir)
                     .map_err(|error| RemoteError::internal(format!("创建附件目录失败：{error}")))?;
-                self.ensure_attachment_grant(&dir, cx);
                 Ok(json!({ "dir": dir.display().to_string() }))
             }
             Command::MessageSend {
@@ -998,15 +997,22 @@ impl Haloeth {
                 let original = text.clone();
                 let mut composed = text;
                 if !attachments.is_empty() {
+                    if self.session.read(cx).status().is_busy() {
+                        return Err(RemoteError::busy(original));
+                    }
+                    let root =
+                        crate::remote::attachments_dir(self.session.read(cx).persists_config())
+                            .join(&self.active.id);
+                    let dir = std::fs::canonicalize(&root)
+                        .map_err(|_| RemoteError::invalid_params("当前会话没有可用附件目录"))?;
                     for path in &attachments {
-                        let file = std::path::Path::new(path);
-                        if !file.is_file() {
-                            return Err(RemoteError::invalid_params(format!("附件不存在：{path}")));
-                        }
-                        if let Some(parent) = file.parent() {
-                            self.ensure_attachment_grant(parent, cx);
+                        let file = std::fs::canonicalize(path)
+                            .map_err(|_| RemoteError::invalid_params("附件不可用"))?;
+                        if file.parent() != Some(dir.as_path()) || !file.is_file() {
+                            return Err(RemoteError::invalid_params("附件不属于当前会话"));
                         }
                     }
+                    self.ensure_attachment_grant(&dir, cx);
                     composed = compose_attachment_text(&original, &attachments);
                 }
                 if self.submit_message(&composed, cx) {
