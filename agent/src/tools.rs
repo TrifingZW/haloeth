@@ -26,7 +26,7 @@ pub struct BuiltinOptions {
     pub disabled: Vec<String>,
     /// 绘图配置（OpenAI 兼容同步接口）。
     pub image: Option<ImageOptions>,
-    /// 绘图配置（异步任务接口）。
+    /// 绘图配置（异步任务接口）；显式的任务适配器优先于同步接口。
     pub image_job: Option<JobOptions>,
     /// 视频生成配置。
     pub video: Option<JobOptions>,
@@ -51,9 +51,6 @@ pub fn builtin_tools(options: &BuiltinOptions) -> ToolSet {
     {
         tools.insert(tool).expect("内置工具名称固定且互不冲突");
     }
-    if let Some(image) = &options.image {
-        tools.insert(ImageTool::new(image.clone())).expect("内置工具名称固定且互不冲突");
-    }
     if let Some(image) = &options.image_job {
         tools
             .insert(JobTool::new_image(
@@ -62,6 +59,8 @@ pub fn builtin_tools(options: &BuiltinOptions) -> ToolSet {
                 image.clone(),
             ))
             .expect("内置工具名称固定且互不冲突");
+    } else if let Some(image) = &options.image {
+        tools.insert(ImageTool::new(image.clone())).expect("内置工具名称固定且互不冲突");
     }
     if let Some(video) = &options.video {
         tools
@@ -139,10 +138,11 @@ mod tests {
                 timeout: std::time::Duration::from_secs(5),
                 headers: Default::default(),
             }),
-            ..Default::default()
+            ..options
         };
         let tools = builtin_tools(&options);
-        assert!(tools.get("generate_image").is_some());
+        let image = tools.get("generate_image").expect("one image backend");
+        assert!(!image.spec().inputs.contains_key("size"), "异步任务适配器优先");
     }
 
     #[test]
