@@ -1,31 +1,25 @@
 //! 参考命令行客户端：连接远程服务并收发消息。
 //!
-//! 用法：`cargo run --example remote-cli -- <ws-url 或 wss-url> <token> [--fp <指纹>]`
-//!
-//! 地址、令牌与指纹来自偏好设置「远程」中的配对二维码。
+//! 从偏好设置「远程」取得主机、端口、设备令牌和可选的证书指纹。
+//! 建议通过环境变量 `HALOETH_REMOTE_TOKEN` 提供令牌，避免写入命令历史或进程参数。
+//! 自签服务用 `cargo run --example remote-cli -- wss://<主机>:<端口>/v1 --fp <指纹>`；
+//! 明文服务用 `ws://` 且仅限可信网络。地址本身不携带凭据。
 
 use std::io::{BufRead, Write};
 
-use remote::proto::dto::ChatRoleDto;
+use remote::proto::dto::{
+    ActivityStatusDto, AppStateDto, ApprovalDecisionDto, ChatRoleDto, RiskLevelDto,
+    SessionStatusDto, TranscriptEntryDto,
+};
 use serde_json::json;
 
 fn main() {
-    let mut arguments = std::env::args().skip(1);
-    let (Some(url), Some(token)) = (arguments.next(), arguments.next()) else {
-        usage();
-        std::process::exit(2);
-    };
-    let mut fingerprint = None;
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--fp" => fingerprint = arguments.next(),
-            other => {
-                eprintln!("未知参数：{other}");
-                usage();
-                std::process::exit(2);
-            }
-        }
-    }
+    let options = parse_args(std::env::args().skip(1), std::env::var("HALOETH_REMOTE_TOKEN").ok())
+        .unwrap_or_else(|message| {
+            eprintln!("{message}");
+            eprintln!("用法：remote-cli <连接地址> [设备令牌] [--fp <证书指纹>]");
+            std::process::exit(2);
+        });
 
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
@@ -34,33 +28,67 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(error) = runtime.block_on(run(url, token, fingerprint)) {
+    if let Err(error) = runtime.block_on(run(options)) {
         eprintln!("{error}");
         std::process::exit(1);
     }
 }
 
-/// 打印用法。
-fn usage() {
-    eprintln!("用法：remote-cli <ws-url 或 wss-url> <token> [--fp <证书指纹>]");
-}
-
-/// 命令行主循环：标准输入与通知流并行处理。
-async fn run(
+struct Options {
     url: String,
     token: String,
     fingerprint: Option<String>,
-) -> Result<(), remote::client::ClientError> {
+}
+
+/// 保留位置令牌以兼容原有脚本；参数错误不回显可能含有凭据的原文。
+fn parse_args(
+    mut args: impl Iterator<Item = String>,
+    env_token: Option<String>,
+) -> Result<Options, &'static str> {
+    let url = args.next().ok_or("缺少连接地址")?;
+    let mut token = None;
+    let mut fingerprint = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--fp" if fingerprint.is_none() => {
+                fingerprint = Some(
+                    args.next()
+                        .filter(|value| !value.starts_with('-') && !value.trim().is_empty())
+                        .ok_or("--fp 必须指定证书指纹")?,
+                );
+            }
+            _ if !arg.starts_with('-') && token.is_none() && fingerprint.is_none() => {
+                token = Some(arg)
+            }
+            _ => return Err("参数重复、顺序错误或无法识别"),
+        }
+    }
+    let token = token
+        .or(env_token)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("请通过 HALOETH_REMOTE_TOKEN 提供设备令牌")?;
+    Ok(Options {
+        url,
+        token,
+        fingerprint,
+    })
+}
+
+/// 命令行主循环：标准输入与通知流并行处理。
+async fn run(options: Options) -> Result<(), remote::client::ClientError> {
+    let Options {
+        url,
+        token,
+        fingerprint,
+    } = options;
     let mut client = match fingerprint.as_deref() {
         Some(fingerprint) => {
             remote::client::Client::connect_pinned(&url, &token, fingerprint).await?
         }
         None => remote::client::Client::connect(&url, &token).await?,
     };
-    println!(
-        "已连接：{url}（服务端 {}）",
-        client.welcome()["server"]["version"].as_str().unwrap_or("-")
-    );
+    drop(token);
+    println!("已连接（服务端 {}）", client.welcome()["server"]["version"].as_str().unwrap_or("-"));
     println!("输入 /help 查看命令；其它输入作为消息发送。");
 
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -76,11 +104,17 @@ async fn run(
         }
     });
 
+    let mut cursor = None;
     loop {
         let line = tokio::select! {
             notification = client.next_notification() => {
                 match notification {
-                    Ok(Some((_seq, notification))) => print_notification(&notification),
+                    Ok(Some((seq, notification))) => {
+                        if cursor.is_none_or(|seen| seq > seen) {
+                            print_notification(&notification);
+                            cursor = Some(seq);
+                        }
+                    }
                     Ok(None) => {
                         println!("连接已关闭");
                         break;
@@ -102,11 +136,11 @@ async fn run(
             continue;
         }
         if let Some(id) = line.strip_prefix("/approve ") {
-            resolve(&mut client, id.trim(), "allow_once").await;
+            resolve(&mut client, id.trim(), ApprovalDecisionDto::AllowOnce).await;
             continue;
         }
         if let Some(id) = line.strip_prefix("/deny ") {
-            resolve(&mut client, id.trim(), "deny").await;
+            resolve(&mut client, id.trim(), ApprovalDecisionDto::Deny).await;
             continue;
         }
         match line.as_str() {
@@ -117,12 +151,10 @@ async fn run(
                 Err(error) => println!("取消失败：{error}"),
             },
             "/state" => match client.request("state.get", json!({})).await {
-                Ok(value) => println!(
-                    "{} · {} · {}",
-                    value["state"]["title"].as_str().unwrap_or("-"),
-                    value["state"]["status"].as_str().unwrap_or("-"),
-                    value["state"]["activity"].as_str().unwrap_or("")
-                ),
+                Ok(value) => match serde_json::from_value::<AppStateDto>(value["state"].clone()) {
+                    Ok(state) => println!("{} · {}", state.title, status_label(state.status)),
+                    Err(_) => println!("状态响应格式无效"),
+                },
                 Err(error) => println!("读取失败：{error}"),
             },
             _ => match client.request("message.send", json!({ "text": line })).await {
@@ -144,13 +176,13 @@ async fn run(
 }
 
 /// 提交一次审批。
-async fn resolve(client: &mut remote::client::Client, id: &str, decision: &str) {
+async fn resolve(client: &mut remote::client::Client, id: &str, decision: ApprovalDecisionDto) {
     if id.is_empty() {
         println!("用法：/approve <id> 或 /deny <id>");
         return;
     }
     match client.request("approval.resolve", json!({ "id": id, "decision": decision })).await {
-        Ok(_) => println!("已提交审批：{id} → {decision}"),
+        Ok(_) => println!("已提交审批：{id} → {}", decision_label(decision)),
         Err(error) => println!("审批失败：{error}"),
     }
 }
@@ -170,7 +202,14 @@ fn print_notification(notification: &remote::Notification) {
     use remote::Notification;
     match notification {
         Notification::TranscriptReset(reset) => {
-            println!("\n[会话] {} 条记录", reset.entries.len())
+            println!("\n[会话] {} 条记录", reset.entries.len());
+            for entry in &reset.entries {
+                if let TranscriptEntryDto::Activity(card) = entry
+                    && card.status == ActivityStatusDto::Pending
+                {
+                    println!("[审批] {}：/approve {} 或 /deny {}", card.title, card.id, card.id);
+                }
+            }
         }
         Notification::MessageAppended(appended) => {
             println!("\n{}：{}", role_label(appended.role), appended.text)
@@ -201,14 +240,23 @@ fn print_notification(notification: &remote::Notification) {
             finished.elapsed_ms,
             finished.preview
         ),
-        Notification::ApprovalRequested(requested) => println!(
-            "\n[审批] {}（{}，风险 {:?}）：/approve {} 或 /deny {}",
-            requested.summary, requested.tool, requested.risk, requested.id, requested.id
-        ),
+        Notification::ApprovalRequested(requested) => {
+            let risk = match requested.risk {
+                RiskLevelDto::Low => "低",
+                RiskLevelDto::Medium => "中",
+                RiskLevelDto::High => "高",
+            };
+            print!("\n[审批] {}（{}，风险{}）：", requested.summary, requested.tool, risk);
+            if requested.manual {
+                println!("/approve {} 或 /deny {}", requested.id, requested.id);
+            } else {
+                println!("审核模型判定中");
+            }
+        }
         Notification::ApprovalResolved(resolved) => println!(
-            "[审批] {} → {:?}{}",
+            "[审批] {} → {}{}",
             resolved.id,
-            resolved.decision,
+            decision_label(resolved.decision),
             if resolved.reason.is_empty() {
                 String::new()
             } else {
@@ -222,8 +270,8 @@ fn print_notification(notification: &remote::Notification) {
         }
         Notification::PlanAppended(plan) => println!("\n[计划]\n{}", plan.text),
         Notification::StatusChanged(changed) => println!(
-            "[状态] {:?}{}",
-            changed.status,
+            "[状态] {}{}",
+            status_label(changed.status),
             changed
                 .activity
                 .as_deref()
@@ -237,9 +285,30 @@ fn print_notification(notification: &remote::Notification) {
             println!("[会话列表] {} 个", sessions.summaries.len())
         }
         Notification::StateChanged(state) => {
-            println!("[状态] {} · {:?}", state.state.title, state.state.status)
+            println!("[状态] {} · {}", state.state.title, status_label(state.state.status))
         }
         Notification::Shutdown(shutdown) => println!("[服务] 已停止：{}", shutdown.reason),
+    }
+}
+
+fn decision_label(decision: ApprovalDecisionDto) -> &'static str {
+    match decision {
+        ApprovalDecisionDto::AllowOnce => "允许一次",
+        ApprovalDecisionDto::AllowAlways => "始终允许",
+        ApprovalDecisionDto::Deny => "拒绝",
+    }
+}
+
+fn status_label(status: SessionStatusDto) -> &'static str {
+    match status {
+        SessionStatusDto::Idle => "就绪",
+        SessionStatusDto::Preparing => "准备中",
+        SessionStatusDto::Running => "运行中",
+        SessionStatusDto::AwaitingApproval => "等待确认",
+        SessionStatusDto::Cancelling => "正在取消",
+        SessionStatusDto::Unconfigured => "未配置密钥",
+        SessionStatusDto::Unselected => "未选择模型",
+        SessionStatusDto::Failed => "运行失败",
     }
 }
 
@@ -248,5 +317,29 @@ fn role_label(role: ChatRoleDto) -> &'static str {
     match role {
         ChatRoleDto::User => "你",
         ChatRoleDto::Assistant => "助手",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_flag_never_becomes_an_unpinned_connection() {
+        let parse = |tail: &[&str]| {
+            parse_args(
+                std::iter::once("wss://localhost/v1")
+                    .chain(tail.iter().copied())
+                    .map(str::to_owned),
+                Some("from-env".to_owned()),
+            )
+        };
+        for tail in [&["--fp"][..], &["token", "--fp"], &["--fp", ""], &["--fp", "pin", "--fp"]] {
+            assert!(parse(tail).is_err());
+        }
+        let pinned = parse(&["--fp", "pin"]).expect("可单独提供指纹");
+        assert_eq!(pinned.token, "from-env");
+        assert_eq!(pinned.fingerprint.as_deref(), Some("pin"));
+        assert_eq!(parse(&["positional"]).expect("位置令牌仍可用").token, "positional");
     }
 }
