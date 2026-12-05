@@ -5,6 +5,7 @@
 
 pub mod default;
 pub mod fs;
+pub(crate) mod http;
 pub mod media;
 pub mod search;
 pub mod shell;

@@ -58,10 +58,7 @@ impl FetchUrlTool {
             argument: Some("url".to_owned()),
         });
         Self {
-            client: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: reqwest::Client::new(),
             spec,
         }
     }
@@ -81,39 +78,35 @@ impl Tool for FetchUrlTool {
     fn invoke<'a>(&'a self, arguments: &'a Map<String, Value>) -> ToolFuture<'a> {
         Box::pin(async move {
             let url = arguments.get("url").and_then(Value::as_str).unwrap_or_default();
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                return Err(failure(format!("{url} is not an http(s) URL")));
-            }
+            let url = reqwest::Url::parse(url)
+                .ok()
+                .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+                .ok_or_else(|| failure("expected an absolute http(s) URL".to_owned()))?;
             let response = self
                 .client
                 .get(url)
+                .timeout(REQUEST_TIMEOUT)
                 .send()
                 .await
-                .map_err(|error| failure(format!("request to {url} failed: {error}")))?;
+                .map_err(|error| failure(super::http::transport_error(error)))?;
 
             let status = response.status();
             if !status.is_success() {
-                return Err(failure(format!("request to {url} was rejected with status {status}")));
-            }
-            if response.content_length().is_some_and(|length| length > MAX_BODY_BYTES as u64) {
-                return Err(failure(format!(
-                    "{url} is larger than the {MAX_BODY_BYTES} byte limit"
-                )));
+                return Err(failure(format!("request was rejected with status {status}")));
             }
             let is_html = response
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.contains("html"));
-            let body = response
-                .text()
-                .await
-                .map_err(|error| failure(format!("failed to read {url}: {error}")))?;
+            let bytes =
+                super::http::limited_body(response, MAX_BODY_BYTES).await.map_err(failure)?;
+            let body = String::from_utf8_lossy(&bytes);
 
             let content = if is_html {
                 html_to_text(&body)
             } else {
-                body
+                body.into_owned()
             };
             Ok(Value::String(truncate(content.trim(), MAX_PAGE_LENGTH)).into())
         })

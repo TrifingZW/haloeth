@@ -21,7 +21,7 @@ const MAX_RESPONSE: usize = 40_000;
 const MAX_SNIPPET: usize = 800;
 
 /// 搜索接口配置。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SearchOptions {
     /// 接口地址，例如 `https://api.deepseek.com/v1/tools/search`。
     pub endpoint: String,
@@ -29,6 +29,14 @@ pub struct SearchOptions {
     pub api_key: String,
     /// 默认返回结果数。
     pub max_results: usize,
+}
+
+impl std::fmt::Debug for SearchOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchOptions")
+            .field("max_results", &self.max_results)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SearchOptions {
@@ -56,7 +64,9 @@ impl WebSearchTool {
     ///
     /// 接口地址不是 http(s) 绝对地址时返回 [`ToolError::InvalidSpec`]。
     pub fn new(options: SearchOptions) -> Result<Self, ToolError> {
-        if !(options.endpoint.starts_with("http://") || options.endpoint.starts_with("https://")) {
+        if !reqwest::Url::parse(&options.endpoint)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        {
             return Err(ToolError::InvalidSpec {
                 name: WEB_SEARCH.to_owned(),
                 reason: "the search endpoint must be an http(s) URL".to_owned(),
@@ -75,12 +85,12 @@ impl WebSearchTool {
         .effect(ToolEffect::Network {
             argument: None,
         });
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(
-            |error| ToolError::InvalidSpec {
+        let client = super::http::provider_client()
+            .map_err(|reason| ToolError::InvalidSpec {
                 name: WEB_SEARCH.to_owned(),
-                reason: error.to_string(),
-            },
-        )?;
+                reason,
+            })?
+            .clone();
         Ok(Self {
             client,
             options,
@@ -108,35 +118,39 @@ impl Tool for WebSearchTool {
             let max_results = arguments
                 .get("max_results")
                 .and_then(Value::as_u64)
-                .map_or(self.options.max_results, |value| value as usize)
+                .map_or(self.options.max_results, |value| value.min(20) as usize)
                 .clamp(1, 20);
 
             let mut request = self
                 .client
                 .post(&self.options.endpoint)
+                .timeout(Duration::from_secs(30))
                 .json(&self.request_body(query, max_results));
             if !self.options.api_key.is_empty() {
                 request = request.bearer_auth(&self.options.api_key);
             }
             let response = request.send().await.map_err(|error| ToolError::ExecutionFailed {
                 name: WEB_SEARCH.to_owned(),
-                reason: format!("search request failed: {error}"),
+                reason: super::http::transport_error(error),
             })?;
             let status = response.status();
-            let body = response.text().await.map_err(|error| ToolError::ExecutionFailed {
-                name: WEB_SEARCH.to_owned(),
-                reason: format!("failed to read the search response: {error}"),
-            })?;
+
             if !status.is_success() {
                 return Err(ToolError::ExecutionFailed {
                     name: WEB_SEARCH.to_owned(),
                     reason: format!(
                         "search was rejected with status {status}: {}",
-                        truncate(&body, 500)
+                        super::http::error_detail(response).await
                     ),
                 });
             }
-            Ok(Value::String(render_results(query, &body)).into())
+            let body = super::http::limited_body(response, 2_000_000).await.map_err(|reason| {
+                ToolError::ExecutionFailed {
+                    name: WEB_SEARCH.to_owned(),
+                    reason,
+                }
+            })?;
+            Ok(Value::String(render_results(query, &String::from_utf8_lossy(&body))).into())
         })
     }
 }
@@ -209,6 +223,11 @@ mod tests {
         let error = WebSearchTool::new(SearchOptions::new("ftp://example.com", "")).err();
 
         assert!(matches!(error, Some(ToolError::InvalidSpec { .. })));
+        assert!(WebSearchTool::new(SearchOptions::new("https://", "")).is_err());
+        assert!(
+            !format!("{:?}", SearchOptions::new("endpoint-marker", "auth-marker"))
+                .contains("marker")
+        );
     }
 
     #[test]
