@@ -6,18 +6,26 @@ use std::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
 
-/// 生成 256 位随机令牌（64 位十六进制）。
-///
-/// 以两次 UUID v4 拼接，避免为令牌引入额外的随机数依赖。
+/// 从密码学随机源取满 32 字节；不可用时不签发令牌。
+pub fn try_new_token() -> Result<String, rustls::crypto::GetRandomFailed> {
+    let mut bytes = [0; 32];
+    rustls::crypto::aws_lc_rs::default_provider().secure_random.fill(&mut bytes)?;
+    Ok(hex(&bytes))
+}
+
+/// 生成 256 位随机令牌（64 个十六进制字符）。需要处理熵源故障时使用 [`try_new_token`]。
 pub fn new_token() -> String {
-    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+    try_new_token().expect("系统安全随机源不可用，不能生成设备令牌")
 }
 
 /// 令牌摘要（SHA-256 十六进制）。
 pub fn hash_token(token: &str) -> String {
-    let digest = Sha256::digest(token.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
+    hex(&Sha256::digest(token.as_bytes()))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         let _ = write!(hex, "{byte:02x}");
     }
     hex

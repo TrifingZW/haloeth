@@ -3,7 +3,6 @@
 //! 远程服务的 TLS 采用自签证书：客户端通过配对信息中的 SHA-256 指纹钉扎
 //! （TOFU），不依赖公共 CA。
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -13,7 +12,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
 
 /// 自签证书材料。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SelfSigned {
     /// 证书 PEM。
     pub cert_pem: String,
@@ -21,6 +20,12 @@ pub struct SelfSigned {
     pub key_pem: String,
     /// 证书 DER 的 SHA-256 指纹（十六进制），供客户端钉扎。
     pub fingerprint: String,
+}
+
+impl std::fmt::Debug for SelfSigned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelfSigned").field("fingerprint", &self.fingerprint).finish_non_exhaustive()
+    }
 }
 
 /// 生成自签证书。
@@ -45,12 +50,7 @@ pub fn self_signed(hosts: &[String]) -> Result<SelfSigned, String> {
 
 /// 证书 DER 的 SHA-256 指纹（十六进制）。
 pub fn fingerprint(der: &[u8]) -> String {
-    let digest = Sha256::digest(der);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    crate::auth::hex(&Sha256::digest(der))
 }
 
 /// 从 PEM 证书计算指纹；PEM 无法解析时返回 [`None`]。
