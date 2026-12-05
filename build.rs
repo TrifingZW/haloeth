@@ -1,7 +1,6 @@
 //! 构建脚本：把应用图标与版本信息嵌入可执行文件。
 //!
-//! 资源脚本写入 `OUT_DIR`，由 `embed-resource` 编译并链接；非 Windows 目标由它判定为
-//! `NotWindows` 后跳过，因此这里不按平台分支。
+//! 仅为 Windows 目标生成资源脚本；交叉编译时以 Cargo 的目标平台而非宿主平台为准。
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -15,10 +14,16 @@ struct VersionInfo {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if read_env("CARGO_CFG_TARGET_OS") != "windows" {
+        return;
+    }
     println!("cargo:rerun-if-changed=assets/icon.ico");
 
-    let out_dir = PathBuf::from(read_env("OUT_DIR"));
-    let icon = Path::new(&read_env("CARGO_MANIFEST_DIR")).join("assets").join("icon.ico");
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("缺少 OUT_DIR"));
+    let root =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("缺少 CARGO_MANIFEST_DIR"));
+    let icon = root.join("assets").join("icon.ico");
     let version = VersionInfo {
         numeric: format!(
             "{},{},{},0",
