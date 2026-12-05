@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, http::Uri};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::proto::{Notification, NotificationFrame, PROTOCOL_VERSION, RemoteError, ResponseFrame};
@@ -49,7 +49,10 @@ pub struct Client {
 }
 
 impl Client {
-    /// 建立连接并完成 `hello`；返回时已收到 welcome 与首条快照。
+    /// 完成 `hello` 并取得 welcome；首条快照由 [`Self::next_notification`] 读取。
+    ///
+    /// `ws://` 为明文；`wss://` 默认校验证书链。自签服务请使用 [`Self::connect_pinned`]。
+    /// 令牌只放在 `hello` 中，不要放入地址。
     pub async fn connect(url: &str, token: &str) -> Result<Self, ClientError> {
         Self::connect_with(url, token, None).await
     }
@@ -60,24 +63,28 @@ impl Client {
         token: &str,
         fingerprint: &str,
     ) -> Result<Self, ClientError> {
-        let config = crate::tls::pinned_client_config(fingerprint).map_err(ClientError::Connect)?;
-        let connector = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(config));
-        Self::connect_with(url, token, Some(connector)).await
+        Self::connect_with(url, token, Some(fingerprint)).await
     }
 
-    /// 带传输配置的连接；`None` 为明文 `ws://`。
+    /// 先核对地址和钉扎要求，再建立传输；握手失败不尝试其他传输。
     async fn connect_with(
         url: &str,
         token: &str,
-        connector: Option<tokio_tungstenite::Connector>,
+        fingerprint: Option<&str>,
     ) -> Result<Self, ClientError> {
+        let uri = endpoint(url, fingerprint.is_some())?;
+        let connector = fingerprint
+            .map(crate::tls::pinned_client_config)
+            .transpose()
+            .map_err(ClientError::Connect)?
+            .map(|config| tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(config)));
         let (socket, _response) =
-            tokio_tungstenite::connect_async_tls_with_config(url, None, false, connector)
+            tokio_tungstenite::connect_async_tls_with_config(uri, None, false, connector)
                 .await
                 .map_err(|error| ClientError::Connect(error.to_string()))?;
         let mut client = Self {
             socket,
-            next_id: 1,
+            next_id: 0,
             pending: VecDeque::new(),
             welcome: Value::Null,
         };
@@ -93,7 +100,7 @@ impl Client {
                 }),
             )
             .await
-            .map_err(|error| ClientError::Connect(error.to_string()))?;
+            .map_err(|_| ClientError::Connect("鉴权未完成，请核对配对令牌与服务状态".to_owned()))?;
         Ok(client)
     }
 
@@ -128,7 +135,7 @@ impl Client {
         }
     }
 
-    /// 读取下一条通知；连接关闭时返回 `None`。
+    /// 读取下一条通知；连接关闭时返回 `None`。序号为服务端原值，由消费方按游标去重。
     pub async fn next_notification(&mut self) -> Result<Option<(u64, Notification)>, RemoteError> {
         if let Some(item) = self.pending.pop_front() {
             return Ok(Some(item));
@@ -178,7 +185,52 @@ impl Client {
     }
 }
 
-/// 客户端连接路径：`host` 为 `ws://` 或 `wss://` 前缀后的地址。
+/// 校验实际用于连接的 URI。钉扎只在 TLS 中生效，不能仅依靠传入 TLS 连接器。
+fn endpoint(url: &str, pinned: bool) -> Result<Uri, ClientError> {
+    let uri = url.parse::<Uri>().map_err(|_| ClientError::Connect("地址格式无效".to_owned()))?;
+    if pinned && uri.scheme_str() != Some("wss") {
+        return Err(ClientError::Connect("指定证书指纹时必须使用 wss:// 地址".to_owned()));
+    }
+    if !matches!(uri.scheme_str(), Some("ws" | "wss")) || uri.host().is_none_or(str::is_empty) {
+        return Err(ClientError::Connect("需要带主机名的 ws:// 或 wss:// 地址".to_owned()));
+    }
+    if uri.authority().is_some_and(|authority| authority.as_str().contains('@'))
+        || uri.query().is_some()
+        || url.contains('#')
+    {
+        return Err(ClientError::Connect(
+            "地址不应含用户信息、查询串或片段；请单独提供令牌".to_owned(),
+        ));
+    }
+    Ok(uri)
+}
+
+/// 构造明文 `ws://` 地址；`address` 为主机及可选端口，不含协议前缀。
 pub fn url(address: &str, path: &str) -> String {
     format!("ws://{address}{path}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_requires_tls_before_connecting() {
+        let plain = "ws://localhost/v1";
+        assert!(endpoint(plain, false).is_ok());
+        assert!(endpoint(plain, true).is_err());
+        assert!(endpoint("wss://localhost/v1", true).is_ok());
+    }
+
+    #[test]
+    fn credentials_are_separate_from_the_endpoint_and_diagnostics() {
+        for url in [
+            "wss://localhost/v1?token=private-value",
+            "wss://private-value@localhost/v1",
+            "wss://localhost/v1#private-value",
+        ] {
+            let error = endpoint(url, true).expect_err("令牌不能放进连接地址");
+            assert!(!error.to_string().contains("private-value"));
+        }
+    }
 }
