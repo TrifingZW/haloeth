@@ -172,10 +172,7 @@ impl Haloeth {
                     id,
                     decision,
                 } => {
-                    this.session.update(cx, |session, cx| {
-                        session.resolve_approval(id, *decision, cx);
-                    });
-                    this.save_active(cx);
+                    this.session.read(cx).resolve_approval(id, *decision);
                 }
                 ConversationEvent::OpenImage {
                     path,
@@ -222,6 +219,9 @@ impl Haloeth {
                     let settings = this.tts_settings(cx);
                     this.tts.speak(text, settings);
                 }
+            }
+            if this.active.rules != session.read(cx).always_allow() {
+                this.save_active(cx);
             }
             cx.notify();
         });
@@ -1024,8 +1024,7 @@ impl Haloeth {
                 decision,
             } => {
                 let decision = crate::remote::decision_from(decision);
-                self.session.update(cx, |session, cx| session.resolve_approval(&id, decision, cx));
-                self.save_active(cx);
+                self.session.read(cx).resolve_approval(&id, decision);
                 Ok(Value::Null)
             }
             Command::SessionNew => {

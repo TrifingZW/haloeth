@@ -537,24 +537,12 @@ impl Session {
         self.publish_remote_status();
     }
 
-    /// 回传一次审批决定。
-    pub fn resolve_approval(
-        &mut self,
-        id: &str,
-        decision: ApprovalDecision,
-        cx: &mut Context<Self>,
-    ) {
-        if decision == ApprovalDecision::AllowAlways
-            && let Some(request) = self.pending.get(id)
-            && let Some(rule) = allow_rule_for(request)
-            && !self.always_allow.iter().any(|existing| existing == &rule)
-        {
-            self.always_allow.push(rule);
+    /// 将决定交给待处理的人工审批；返回是否成功送达。
+    pub fn resolve_approval(&self, id: &str, decision: ApprovalDecision) -> bool {
+        if self.status == Status::Cancelling || !self.pending.get(id).is_some_and(|r| r.manual) {
+            return false;
         }
-        if let Some(approval) = &self.approval {
-            approval.resolve(id, decision);
-        }
-        cx.notify();
+        self.approval.as_ref().is_some_and(|approval| approval.resolve(id, decision))
     }
 
     /// 清空代理记忆，开始新的会话上下文
@@ -757,9 +745,17 @@ impl Session {
                 }
                 agent::Activity::ApprovalResolved {
                     id,
+                    decision,
                     ..
                 } => {
-                    self.pending.remove(id);
+                    let request = self.pending.remove(id);
+                    if *decision == ApprovalDecision::AllowAlways
+                        && let Some(request) = request.filter(|request| request.manual)
+                        && let Some(rule) = allow_rule_for(&request)
+                        && !self.always_allow.contains(&rule)
+                    {
+                        self.always_allow.push(rule);
+                    }
                     if self.status == Status::AwaitingApproval && self.pending.is_empty() {
                         self.status = Status::Running;
                     }
