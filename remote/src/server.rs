@@ -217,7 +217,7 @@ impl AssetWhitelist {
     }
 }
 
-/// 鉴权失败限速。
+/// 鉴权失败限速；来源记录满时，先回收过期记录，再淘汰最早的记录。
 pub(crate) struct AuthLimiter {
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     limit: u32,
@@ -225,6 +225,9 @@ pub(crate) struct AuthLimiter {
 }
 
 impl AuthLimiter {
+    const CAPACITY: usize = 4096;
+
+    /// 创建按来源计数的限速器。
     fn new(limit: u32, window: Duration) -> Self {
         Self {
             failures: Mutex::new(HashMap::new()),
@@ -248,9 +251,19 @@ impl AuthLimiter {
         let Ok(mut failures) = self.failures.lock() else {
             return;
         };
-        let entry = failures.entry(ip).or_insert((0, Instant::now()));
-        if entry.1.elapsed() >= self.window {
-            *entry = (0, Instant::now());
+        let now = Instant::now();
+        if !failures.contains_key(&ip) && failures.len() >= Self::CAPACITY {
+            failures.retain(|_, (_, since)| now.duration_since(*since) < self.window);
+            if failures.len() >= Self::CAPACITY
+                && let Some(oldest) =
+                    failures.iter().min_by_key(|(_, (_, since))| *since).map(|(&oldest, _)| oldest)
+            {
+                failures.remove(&oldest);
+            }
+        }
+        let entry = failures.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= self.window {
+            *entry = (0, now);
         }
         entry.0 = entry.0.saturating_add(1);
     }
@@ -697,6 +710,19 @@ mod tests {
         assert_eq!(bearer(&headers).as_deref(), Some("abc"));
         headers.insert(header::AUTHORIZATION, "Basic abc".parse().expect("authorization"));
         assert_eq!(bearer(&headers), None);
+    }
+
+    /// 来源数达到上限时，保留最新来源的计数且不扩充表容量。
+    #[test]
+    fn auth_limiter_bounds_failure_records() {
+        let limiter = AuthLimiter::new(1, Duration::from_secs(60));
+        for index in 0..AuthLimiter::CAPACITY {
+            limiter.record_failure(IpAddr::V4((index as u32).into()));
+        }
+        let latest = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        limiter.record_failure(latest);
+        assert_eq!(limiter.failures.lock().unwrap().len(), AuthLimiter::CAPACITY);
+        assert!(limiter.blocked(latest));
     }
 
     #[test]
