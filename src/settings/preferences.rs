@@ -119,6 +119,7 @@ impl PrefSection {
 /// 偏好窗口视图。
 pub struct PreferencesWindow {
     session: WeakEntity<Session>,
+    haloeth: WeakEntity<Haloeth>,
     settings: Entity<SettingsForm>,
     models: Entity<ModelsForm>,
     remote: Entity<RemotePage>,
@@ -152,7 +153,7 @@ impl PreferencesWindow {
             )
         });
         let models = cx.new(|cx| ModelsForm::new(window, &config, session.clone(), true, cx));
-        let remote = cx.new(|cx| RemotePage::new(window, session.clone(), haloeth, cx));
+        let remote = cx.new(|cx| RemotePage::new(window, session.clone(), haloeth.clone(), cx));
 
         // 表单内部改动后即时保存：观察通知即可，无需每个控件都手动保存。
         let settings_observation = cx.observe(&settings, |this, _, cx| {
@@ -172,6 +173,7 @@ impl PreferencesWindow {
 
         Self {
             session,
+            haloeth,
             settings,
             models,
             remote,
@@ -239,7 +241,6 @@ impl PreferencesWindow {
 
     /// 从 JSON 导入配置。
     fn import_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = self.session.clone();
         cx.spawn_in(window, async move |this, cx| {
             let picked = rfd::AsyncFileDialog::new()
                 .set_title("导入偏好")
@@ -253,30 +254,25 @@ impl PreferencesWindow {
                 std::fs::read_to_string(path.path()).map_err(|error| error.to_string()).and_then(
                     |text| serde_json::from_str::<Config>(&text).map_err(|error| error.to_string()),
                 );
-            match imported {
-                Ok(mut config) => {
-                    config.normalise();
-                    let _ = config.save();
-                    session.update(cx, |session, cx| session.apply_config(config, cx)).ok();
-                    // 表单持有自己的草稿；不重新载入的话，下一次即时保存会把导入结果覆盖掉。
-                    let section =
-                        this.update(cx, |this, _| this.section).unwrap_or(PrefSection::General);
-                    let _ = cx.update(|window, cx| {
-                        this.update(cx, |this, cx| {
-                            this.error = None;
-                            this.set_section(section, window, cx);
-                        })
-                        .ok();
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    let result = imported.and_then(|config| {
+                        let session = this.session.upgrade().ok_or("会话已关闭")?;
+                        session
+                            .update(cx, |session, cx| session.save_and_apply_config(config, cx))
+                            .map_err(|error| error.to_string())
                     });
-                }
-                Err(error) => {
-                    this.update(cx, |this, cx| {
-                        this.error = Some(format!("导入失败：{error}").into());
-                        cx.notify();
-                    })
-                    .ok();
-                }
-            }
+                    this.error = result.err().map(|error| format!("导入失败：{error}").into());
+                    if this.error.is_none() {
+                        let _ = this.haloeth.update(cx, |haloeth, cx| {
+                            haloeth.sync_input_preferences(cx);
+                            haloeth.sync_remote(cx);
+                        });
+                        this.set_section(this.section, window, cx);
+                    }
+                    cx.notify();
+                });
+            });
         })
         .detach();
     }

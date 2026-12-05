@@ -439,6 +439,31 @@ impl Session {
         self.apply_config(config, cx);
     }
 
+    /// 保存表单草稿，保留由远程页和会话切换独立维护的配置。
+    pub(crate) fn apply_preferences(
+        &mut self,
+        mut draft: Config,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        draft.remote = self.config.remote.clone();
+        draft.storage.last_session = self.config.storage.last_session.clone();
+        self.save_and_apply_config(draft, cx)
+    }
+
+    /// 在持久化成功后应用配置；测试会话不写入用户配置文件。
+    pub(crate) fn save_and_apply_config(
+        &mut self,
+        mut config: Config,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        config.normalise();
+        if self.persists_config() {
+            config.save()?;
+        }
+        self.apply_config(config, cx);
+        Ok(())
+    }
+
     /// 应用配置，并同步到已构建的代理
     pub fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
         let mut config = config;

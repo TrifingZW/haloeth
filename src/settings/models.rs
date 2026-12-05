@@ -416,13 +416,7 @@ impl ModelsForm {
         let Some(config) = self.commit(cx) else {
             return false;
         };
-        if let Err(error) = config.save() {
-            self.error = Some(format!("保存失败：{error}").into());
-            cx.notify();
-            return false;
-        }
-        self.session.update(cx, |session, cx| session.apply_config(config, cx)).ok();
-        true
+        self.apply_draft(config, cx)
     }
 
     /// 即时生效：草稿有变化时保存一次。
@@ -434,20 +428,25 @@ impl ModelsForm {
         if self.draft == self.last_saved {
             return false;
         }
-        // 即时生效不做密钥校验：允许先添加提供商，再慢慢填写密钥。
-        // 测试注入的会话不写真实配置文件。
-        let persist =
-            self.session.upgrade().is_none_or(|session| session.read(cx).persists_config());
-        if persist && let Err(error) = self.draft.save() {
-            self.error = Some(format!("保存失败：{error}").into());
-            cx.notify();
+        // 即时生效允许先添加提供商，再填写密钥。
+        if !self.apply_draft(self.draft.clone(), cx) {
             return false;
         }
-        self.error = None;
-        let config = self.draft.clone();
-        self.last_saved = config.clone();
-        self.session.update(cx, |session, cx| session.apply_config(config, cx)).ok();
+        self.last_saved = self.draft.clone();
         true
+    }
+
+    /// 保存模型草稿，保留独立维护的设备列表与最近会话。
+    fn apply_draft(&mut self, config: Config, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.session.upgrade() else {
+            return false;
+        };
+        let result = session.update(cx, |session, cx| session.apply_preferences(config, cx));
+        self.error = result.as_ref().err().map(|error| format!("保存失败：{error}").into());
+        if result.is_err() {
+            cx.notify();
+        }
+        result.is_ok()
     }
 
     /// 提交草稿：写回字段并校验当前模型的提供商已配置密钥；失败时记录提示。

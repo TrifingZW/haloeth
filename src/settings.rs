@@ -406,20 +406,26 @@ impl SettingsForm {
         if self.draft == self.last_saved {
             return false;
         }
-        // 测试注入的会话不写真实配置文件。
-        let persist =
-            self.session.upgrade().is_none_or(|session| session.read(cx).persists_config());
-        if persist && let Err(error) = self.draft.save() {
-            self.error = Some(format!("保存失败：{error}").into());
-            cx.notify();
+        if !self.apply_draft(cx) {
             return false;
         }
-        self.error = None;
-        let config = self.draft.clone();
-        self.last_saved = config.clone();
-        self.session.update(cx, |session, cx| session.apply_config(config, cx)).ok();
+        self.last_saved = self.draft.clone();
         self.haloeth.update(cx, Haloeth::sync_input_preferences).ok();
         true
+    }
+
+    /// 保存当前草稿并报告持久化失败。
+    fn apply_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.session.upgrade() else {
+            return false;
+        };
+        let result =
+            session.update(cx, |session, cx| session.apply_preferences(self.draft.clone(), cx));
+        self.error = result.as_ref().err().map(|error| format!("保存失败：{error}").into());
+        if result.is_err() {
+            cx.notify();
+        }
+        result.is_ok()
     }
 
     /// 保存：校验、写盘、应用到会话。
@@ -455,15 +461,9 @@ impl SettingsForm {
         self.draft.audio.asr.endpoint = self.asr_endpoint.read(cx).value().trim().to_owned();
         self.draft.audio.tts.endpoint = self.tts_endpoint.read(cx).value().trim().to_owned();
 
-        let persist =
-            self.session.upgrade().is_none_or(|session| session.read(cx).persists_config());
-        if persist && let Err(error) = self.draft.save() {
-            self.error = Some(format!("保存失败：{error}").into());
-            cx.notify();
+        if !self.apply_draft(cx) {
             return false;
         }
-        let config = self.draft.clone();
-        self.session.update(cx, |session, cx| session.apply_config(config, cx)).ok();
         self.haloeth
             .update(cx, |haloeth, cx| {
                 haloeth.sync_input_preferences(cx);
