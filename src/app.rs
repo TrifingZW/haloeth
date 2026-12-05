@@ -940,8 +940,13 @@ impl Haloeth {
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            while let Some((command, reply)) = commands.recv().await {
-                match this.update(cx, |haloeth, cx| haloeth.apply_remote_command(command, cx)) {
+            while let Some((authorization, command, reply)) = commands.recv().await {
+                match this.update(cx, |haloeth, cx| {
+                    if let Some(authorization) = &authorization {
+                        haloeth.remote.check_authorization(authorization)?;
+                    }
+                    haloeth.apply_remote_command(command, cx)
+                }) {
                     Ok(result) => {
                         let _ = reply.send(result);
                     }

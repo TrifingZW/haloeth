@@ -22,7 +22,7 @@ use remote::proto::notify::{
     PlanAppended, ReasoningDelta, Shutdown, StatusChanged, ToolFinished, ToolStarted, UsageChanged,
 };
 use remote::proto::{Command, Notification, RemoteError};
-use remote::{DeviceId, Published, RemoteHost};
+use remote::{DeviceAuthorization, DeviceId, Published, RemoteHost};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -31,7 +31,8 @@ use crate::session::Status;
 use crate::ui::conversation::{ActivityStatus, ChatRole, TranscriptEntry};
 
 /// 命令通道的请求类型。
-pub(crate) type RemoteCommand = (Command, oneshot::Sender<Result<Value, RemoteError>>);
+pub(crate) type RemoteCommand =
+    (Option<DeviceAuthorization>, Command, oneshot::Sender<Result<Value, RemoteError>>);
 
 /// 远程服务的运行状态；偏好页据此展示。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +116,19 @@ impl Shared {
         let _ = self.events.send(published);
     }
 
+    /// 把命令交给界面线程并等待其处理结果。
+    async fn enqueue(
+        &self,
+        authorization: Option<DeviceAuthorization>,
+        command: Command,
+    ) -> Result<Value, RemoteError> {
+        let (sender, receiver) = oneshot::channel();
+        self.commands
+            .send((authorization, command, sender))
+            .map_err(|_| RemoteError::internal("远程桥已停止"))?;
+        receiver.await.map_err(|_| RemoteError::internal("远程桥已停止"))?
+    }
+
     /// 当前计数器高水位。
     fn watermark(&self) -> u64 {
         self.seq.load(Ordering::Relaxed)
@@ -137,9 +151,16 @@ impl RemoteHost for Shared {
     }
 
     async fn dispatch(&self, command: Command) -> Result<Value, RemoteError> {
-        let (sender, receiver) = oneshot::channel();
-        self.commands.send((command, sender)).map_err(|_| RemoteError::internal("远程桥已停止"))?;
-        receiver.await.map_err(|_| RemoteError::internal("远程桥已停止"))?
+        self.enqueue(None, command).await
+    }
+
+    async fn dispatch_authorized(
+        &self,
+        authorization: &DeviceAuthorization,
+        command: Command,
+    ) -> Result<Value, RemoteError> {
+        authorization.check(self)?;
+        self.enqueue(Some(authorization.clone()), command).await
     }
 }
 
@@ -373,6 +394,14 @@ impl RemoteBridge {
         self.shared.events.subscribe()
     }
 
+    /// 在界面线程执行已排队命令前，使用当前设备表复核授权。
+    pub(crate) fn check_authorization(
+        &self,
+        authorization: &DeviceAuthorization,
+    ) -> Result<(), RemoteError> {
+        authorization.check(self.shared.as_ref())
+    }
+
     /// 仅供测试：直接投递一条命令，返回响应接收端。
     #[cfg(test)]
     pub(crate) fn dispatch_for_test(
@@ -380,7 +409,7 @@ impl RemoteBridge {
         command: Command,
     ) -> oneshot::Receiver<Result<Value, RemoteError>> {
         let (sender, receiver) = oneshot::channel();
-        let _ = self.shared.commands.send((command, sender));
+        let _ = self.shared.commands.send((None, command, sender));
         receiver
     }
 }

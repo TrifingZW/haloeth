@@ -9,9 +9,9 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::host::Published;
+use crate::host::{DeviceAuthorization, Published};
 use crate::proto::dto::SnapshotDto;
 use crate::proto::{
     Command, HelloParams, MAX_FRAME_BYTES, NotificationFrame, PROTOCOL_VERSION, RequestFrame,
@@ -45,8 +45,8 @@ pub(crate) async fn handle(
 ) {
     let _guard = ConnectionGuard::enter(state.connections.clone());
     let (mut sink, mut stream) = socket.split();
-    let hello = match authenticate(&mut stream, &state, header_token).await {
-        Ok(frame) => frame,
+    let (hello_id, authorization) = match authenticate(&mut stream, &state, header_token).await {
+        Ok(authenticated) => authenticated,
         Err(AuthFailure::InvalidToken) => {
             state.limiter.record_failure(peer.ip());
             let _ = send_close(&mut sink, CLOSE_FORBIDDEN, "unauthorized").await;
@@ -66,7 +66,7 @@ pub(crate) async fn handle(
     // 先订阅再取快照：订阅之后、快照之前的通知序号不大于水位，
     // 客户端按游标丢弃，不会重复应用。
     let events = state.host.subscribe();
-    let welcome = match state.host.dispatch(Command::Welcome).await {
+    let welcome = match state.host.dispatch_authorized(&authorization, Command::Welcome).await {
         Ok(value) => value,
         Err(error) => {
             tracing::warn!("组装握手响应失败：{error}");
@@ -74,10 +74,12 @@ pub(crate) async fn handle(
             return;
         }
     };
-    if !send_json(&mut sink, &ResponseFrame::ok(hello.id, welcome)).await {
+    if !confirm_authorization(&mut sink, &state, &authorization).await
+        || !send_json(&mut sink, &ResponseFrame::ok(hello_id, welcome)).await
+    {
         return;
     }
-    let snapshot = match state.host.dispatch(Command::Snapshot).await {
+    let snapshot = match state.host.dispatch_authorized(&authorization, Command::Snapshot).await {
         Ok(value) => match serde_json::from_value::<SnapshotDto>(value) {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -100,7 +102,9 @@ pub(crate) async fn handle(
             streaming: snapshot.streaming,
         }),
     );
-    if !send_json(&mut sink, &reset).await {
+    if !confirm_authorization(&mut sink, &state, &authorization).await
+        || !send_json(&mut sink, &reset).await
+    {
         return;
     }
 
@@ -112,12 +116,12 @@ pub(crate) async fn handle(
         events,
         control_rx,
         state.clone(),
-        state.shutdown.clone(),
-        state.options.ping_interval,
+        authorization.clone(),
     ));
     let mut shutdown = state.shutdown.clone();
     loop {
         tokio::select! {
+            _ = &mut writer => return,
             changed = shutdown.changed() => {
                 if changed.is_ok() {
                     break;
@@ -129,7 +133,7 @@ pub(crate) async fn handle(
                         let _ = push_close(&out_tx, CLOSE_TOO_LARGE, "frame too large").await;
                         break;
                     }
-                    match handle_request(&state, text.as_str(), &control_tx, &out_tx).await {
+                    match handle_request(&state, &authorization, text.as_str(), &control_tx, &out_tx).await {
                         Ok(()) => {}
                         Err(code) => {
                             let _ = push_close(&out_tx, code, "protocol error").await;
@@ -170,7 +174,7 @@ async fn authenticate(
     stream: &mut SplitStream<WebSocket>,
     state: &ServerState,
     header_token: Option<String>,
-) -> Result<RequestFrame, AuthFailure> {
+) -> Result<(u64, DeviceAuthorization), AuthFailure> {
     let deadline = tokio::time::sleep(state.options.auth_timeout);
     tokio::pin!(deadline);
     loop {
@@ -191,16 +195,12 @@ async fn authenticate(
                 if frame.op != "hello" {
                     return Err(AuthFailure::Close(CLOSE_UNAUTHORIZED));
                 }
-                let params: HelloParams = serde_json::from_value(frame.params.clone())
+                let params: HelloParams = serde_json::from_value(frame.params)
                     .map_err(|_| AuthFailure::Close(CLOSE_PROTOCOL))?;
-                let token = header_token.or(params.token);
-                let Some(token) = token else {
-                    return Err(AuthFailure::InvalidToken);
-                };
-                return match state.host.authorize(&token) {
-                    Some(_device) => Ok(frame),
-                    None => Err(AuthFailure::InvalidToken),
-                };
+                let token = header_token.or(params.token).ok_or(AuthFailure::InvalidToken)?;
+                let authorization = DeviceAuthorization::authenticate(state.host.as_ref(), token)
+                    .ok_or(AuthFailure::InvalidToken)?;
+                return Ok((frame.id, authorization));
             }
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
             Some(Ok(Message::Close(_))) | None => return Err(AuthFailure::Closed),
@@ -226,10 +226,12 @@ enum WriterControl {
 /// `Err` 表示需要关闭连接。
 async fn handle_request(
     state: &ServerState,
+    authorization: &DeviceAuthorization,
     text: &str,
     control: &mpsc::Sender<WriterControl>,
     out: &mpsc::Sender<Message>,
 ) -> Result<(), u16> {
+    authorization.check(state.host.as_ref()).map_err(|_| CLOSE_FORBIDDEN)?;
     let frame: RequestFrame = serde_json::from_str(text).map_err(|_| CLOSE_PROTOCOL)?;
     if frame.v != PROTOCOL_VERSION {
         return Err(CLOSE_VERSION);
@@ -285,7 +287,7 @@ async fn handle_request(
         },
         other => other,
     };
-    let response = match state.host.dispatch(command).await {
+    let response = match state.host.dispatch_authorized(authorization, command).await {
         Ok(result) => ResponseFrame::ok(id, result),
         Err(error) => ResponseFrame::err(id, error),
     };
@@ -302,10 +304,10 @@ async fn write_loop(
     mut events: broadcast::Receiver<Published>,
     mut control: mpsc::Receiver<WriterControl>,
     state: Arc<ServerState>,
-    mut shutdown: watch::Receiver<bool>,
-    ping_interval: Duration,
+    authorization: DeviceAuthorization,
 ) {
-    let mut ticker = tokio::time::interval(ping_interval);
+    let mut shutdown = state.shutdown.clone();
+    let mut ticker = tokio::time::interval(state.options.ping_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -318,7 +320,7 @@ async fn write_loop(
                     id,
                     responder,
                 }) => {
-                    if !write_replay(&mut sink, &state, session_id, last_seq, id).await {
+                    if !write_replay(&mut sink, &state, &authorization, session_id, last_seq, id).await {
                         return;
                     }
                     let _ = responder.send(());
@@ -327,7 +329,9 @@ async fn write_loop(
             },
             message = out.recv() => match message {
                 Some(message) => {
-                    if sink.send(message).await.is_err() {
+                    if !confirm_authorization(&mut sink, &state, &authorization).await
+                        || sink.send(message).await.is_err()
+                    {
                         return;
                     }
                 }
@@ -338,6 +342,9 @@ async fn write_loop(
             },
             published = events.recv() => match published {
                 Ok(published) => {
+                    if !confirm_authorization(&mut sink, &state, &authorization).await {
+                        return;
+                    }
                     let frame = NotificationFrame::new(published.seq, &published.notification);
                     let Ok(text) = serde_json::to_string(&frame) else {
                         return;
@@ -356,7 +363,9 @@ async fn write_loop(
                 }
             },
             _ = ticker.tick() => {
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if !confirm_authorization(&mut sink, &state, &authorization).await
+                    || sink.send(Message::Ping(Vec::new().into())).await.is_err()
+                {
                     return;
                 }
             }
@@ -374,17 +383,24 @@ async fn write_loop(
 async fn write_replay(
     sink: &mut SplitSink<WebSocket, Message>,
     state: &ServerState,
+    authorization: &DeviceAuthorization,
     session_id: String,
     last_seq: u64,
     id: u64,
 ) -> bool {
     let result = state
         .host
-        .dispatch(Command::Resume {
-            session_id,
-            last_seq,
-        })
+        .dispatch_authorized(
+            authorization,
+            Command::Resume {
+                session_id,
+                last_seq,
+            },
+        )
         .await;
+    if !confirm_authorization(sink, state, authorization).await {
+        return false;
+    }
     let value = match result {
         Ok(value) => value,
         Err(error) => return send_json(sink, &ResponseFrame::err(id, error)).await,
@@ -394,10 +410,9 @@ async fn write_replay(
             let Ok(frame) = serde_json::from_value::<NotificationFrame>(frame.clone()) else {
                 return false;
             };
-            let Ok(text) = serde_json::to_string(&frame) else {
-                return false;
-            };
-            if sink.send(Message::Text(text.into())).await.is_err() {
+            if !confirm_authorization(sink, state, authorization).await
+                || !send_json(sink, &frame).await
+            {
                 return false;
             }
         }
@@ -413,11 +428,27 @@ async fn write_replay(
                 streaming: snapshot.streaming,
             }),
         );
-        if !send_json(sink, &reset).await {
+        if !confirm_authorization(sink, state, authorization).await
+            || !send_json(sink, &reset).await
+        {
             return false;
         }
     }
-    send_json(sink, &ResponseFrame::ok(id, json!({}))).await
+    confirm_authorization(sink, state, authorization).await
+        && send_json(sink, &ResponseFrame::ok(id, json!({}))).await
+}
+
+/// 发送数据前复核设备授权；撤销后关闭连接。
+async fn confirm_authorization(
+    sink: &mut SplitSink<WebSocket, Message>,
+    state: &ServerState,
+    authorization: &DeviceAuthorization,
+) -> bool {
+    if authorization.check(state.host.as_ref()).is_ok() {
+        return true;
+    }
+    let _ = send_close(sink, CLOSE_FORBIDDEN, "unauthorized").await;
+    false
 }
 
 /// 写出一个 JSON 帧。

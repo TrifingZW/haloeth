@@ -13,7 +13,7 @@ pub mod web;
 
 mod conn;
 
-pub use host::{DeviceId, Published, RemoteHost};
+pub use host::{DeviceAuthorization, DeviceId, Published, RemoteHost};
 pub use proto::{
     BROADCAST_CAPACITY, Command, ErrorCode, Notification, PROTOCOL_VERSION, RemoteError,
 };

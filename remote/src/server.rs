@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::conn;
-use crate::host::RemoteHost;
+use crate::host::{DeviceAuthorization, RemoteHost};
 use crate::proto::{
     ASSETS_PATH, ATTACHMENT_LIMIT_BYTES, ATTACHMENTS_PATH, AUTH_TIMEOUT, Command, PING_INTERVAL,
     RemoteError, WS_PATH,
@@ -456,9 +456,10 @@ async fn asset(
     Query(query): Query<AssetQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(response) = authorize_http(&state, &headers, query.token.clone(), peer) {
-        return response;
-    }
+    let authorization = match authorize_http(&state, &headers, query.token, peer) {
+        Ok(authorization) => authorization,
+        Err(status) => return status.into_response(),
+    };
     let path = PathBuf::from(&query.path);
     if !state.assets.contains(&path) {
         return StatusCode::NOT_FOUND.into_response();
@@ -469,7 +470,10 @@ async fn asset(
     let Some(mime) = sniff_image(&bytes) else {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     };
-    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+    if authorization.check(state.host.as_ref()).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-store")], bytes).into_response()
 }
 
 /// HTTP 端点的令牌校验：失败计入来源限速，超限直接拒绝。
@@ -478,21 +482,18 @@ fn authorize_http(
     headers: &HeaderMap,
     query_token: Option<String>,
     peer: SocketAddr,
-) -> Option<Response> {
+) -> Result<DeviceAuthorization, StatusCode> {
     if state.limiter.blocked(peer.ip()) {
-        return Some(StatusCode::TOO_MANY_REQUESTS.into_response());
+        return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    let Some(token) = bearer(headers).or(query_token) else {
-        state.limiter.record_failure(peer.ip());
-        return Some(StatusCode::UNAUTHORIZED.into_response());
-    };
-    match state.host.authorize(&token) {
-        Some(_) => None,
-        None => {
-            state.limiter.record_failure(peer.ip());
-            Some(StatusCode::UNAUTHORIZED.into_response())
-        }
+    if let Some(authorization) = bearer(headers)
+        .or(query_token)
+        .and_then(|token| DeviceAuthorization::authenticate(state.host.as_ref(), token))
+    {
+        return Ok(authorization);
     }
+    state.limiter.record_failure(peer.ip());
+    Err(StatusCode::UNAUTHORIZED)
 }
 
 #[derive(Deserialize)]
@@ -516,9 +517,10 @@ async fn upload(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    if let Some(response) = authorize_http(&state, &headers, query.token.clone(), peer) {
-        return response;
-    }
+    let authorization = match authorize_http(&state, &headers, query.token, peer) {
+        Ok(authorization) => authorization,
+        Err(status) => return status.into_response(),
+    };
     let field = loop {
         match multipart.next_field().await {
             Ok(Some(field)) if field.name() == Some("file") => break field,
@@ -541,8 +543,12 @@ async fn upload(
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     };
     // 目标目录由宿主提供，并已附带会话级隐式只读授权。
-    let dir = match state.host.dispatch(Command::AttachmentTarget).await {
+    let dir = match state.host.dispatch_authorized(&authorization, Command::AttachmentTarget).await
+    {
         Ok(value) => value.get("dir").and_then(serde_json::Value::as_str).map(PathBuf::from),
+        Err(error) if error.code == crate::proto::ErrorCode::Unauthorized => {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         Err(error) => {
             tracing::warn!("附件目录不可用：{error}");
             None
@@ -555,11 +561,18 @@ async fn upload(
         tracing::warn!("创建附件目录失败：{error}");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    if authorization.check(state.host.as_ref()).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let path = dir.join(format!("{id}.{}", extension_for(mime)));
     if let Err(error) = tokio::fs::write(&path, &bytes).await {
         tracing::warn!("写入附件失败：{error}");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if authorization.check(state.host.as_ref()).is_err() {
+        let _ = tokio::fs::remove_file(&path).await;
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     state.attachments.insert(id.clone(), path);
     axum::Json(json!({

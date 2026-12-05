@@ -1,5 +1,6 @@
 //! 回环连接测试：鉴权、命令分发、通知扇出、背压与停机。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use remote::{
 
 /// 内存宿主：记录命令并按固定形状返回握手与快照。
 struct TestHost {
+    authorized: AtomicBool,
     events: broadcast::Sender<Published>,
     commands: Mutex<Vec<Command>>,
     attachment_dir: std::path::PathBuf,
@@ -31,6 +33,7 @@ impl TestHost {
         let attachment_dir =
             std::env::temp_dir().join(format!("haloeth-remote-upload-{}", uuid::Uuid::new_v4()));
         Arc::new(Self {
+            authorized: AtomicBool::new(true),
             events,
             commands: Mutex::new(Vec::new()),
             attachment_dir,
@@ -52,7 +55,8 @@ impl TestHost {
 #[async_trait::async_trait]
 impl RemoteHost for TestHost {
     fn authorize(&self, token: &str) -> Option<DeviceId> {
-        (token == "good-token").then(|| "device-1".to_owned())
+        (token == "good-token" && self.authorized.load(Ordering::Relaxed))
+            .then(|| "device-1".to_owned())
     }
 
     fn subscribe(&self) -> broadcast::Receiver<Published> {
@@ -160,6 +164,40 @@ async fn handshake_streams_notifications_with_sequence_numbers() {
 
     let reply = client.request("ping", json!({})).await.expect("保活");
     assert_eq!(reply, json!({ "t": 1 }));
+}
+
+/// 已建立连接在设备撤销后不再接收通知或分发命令。
+#[tokio::test]
+async fn revoking_a_device_stops_established_connections() {
+    let (host, handle, _assets) = start(64);
+    let endpoint = url(&handle);
+    let mut listener = remote::client::Client::connect(&endpoint, "good-token").await.unwrap();
+    let mut sender = remote::client::Client::connect(&endpoint, "good-token").await.unwrap();
+    for client in [&mut listener, &mut sender] {
+        assert!(matches!(
+            client.next_notification().await.unwrap(),
+            Some((7, Notification::TranscriptReset(_)))
+        ));
+    }
+
+    host.authorized.store(false, Ordering::Relaxed);
+    host.publish(
+        8,
+        Notification::MessageDelta(remote::proto::notify::MessageDelta {
+            text: "更新".into(),
+        }),
+    );
+    let notification = tokio::time::timeout(Duration::from_secs(2), listener.next_notification())
+        .await
+        .expect("设备撤销后应关闭连接")
+        .unwrap();
+    assert!(notification.is_none());
+    let result =
+        tokio::time::timeout(Duration::from_secs(2), sender.request("session.new", json!({})))
+            .await
+            .expect("设备撤销后应拒绝命令");
+    assert!(result.is_err());
+    assert!(host.commands().is_empty());
 }
 
 #[tokio::test]
