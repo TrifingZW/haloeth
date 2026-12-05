@@ -153,9 +153,12 @@ impl SessionStore {
         &self.root
     }
 
-    /// 指定会话的文件路径。
-    pub fn path_for(&self, id: &str) -> PathBuf {
-        self.root.join(format!("{id}.json"))
+    /// 仅接受与应用生成格式一致的会话标识，避免构造目录以外的路径。
+    fn path_for(&self, id: &str) -> Result<PathBuf, String> {
+        if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id) {
+            return Err("会话标识无效".to_owned());
+        }
+        Ok(self.root.join(format!("{id}.json")))
     }
 
     /// 创建一个会话并立即写入磁盘。
@@ -171,15 +174,31 @@ impl SessionStore {
 
     /// 读取一个会话。
     pub fn load(&self, id: &str) -> Result<SessionFile, String> {
-        let path = self.path_for(id);
+        let path = self.path_for(id)?;
         let text = fs::read_to_string(&path).map_err(|error| format!("读取会话失败：{error}"))?;
-        serde_json::from_str(&text).map_err(|error| format!("会话文件损坏：{error}"))
+        let file: SessionFile =
+            serde_json::from_str(&text).map_err(|error| format!("会话文件损坏：{error}"))?;
+        if file.id != id {
+            return Err("会话标识与文件名不一致".to_owned());
+        }
+        Ok(file)
     }
 
     /// 保存会话；刷新更新时间并原子替换文件。
     pub fn save(&self, file: &mut SessionFile) -> Result<(), String> {
+        let path = self.path_for(&file.id)?;
         fs::create_dir_all(&self.root).map_err(|error| format!("创建会话目录失败：{error}"))?;
-        file.updated_at = now_millis();
+        let previous = file.updated_at;
+        file.updated_at = now_millis().max(previous);
+        let result = self.write(file, &path);
+        if result.is_err() {
+            file.updated_at = previous;
+        }
+        result
+    }
+
+    /// 将序列化后的会话原子替换到已经校验的目标路径。
+    fn write(&self, file: &SessionFile, path: &Path) -> Result<(), String> {
         let text =
             serde_json::to_string_pretty(file).map_err(|error| format!("序列化失败：{error}"))?;
 
@@ -187,8 +206,7 @@ impl SessionStore {
             .map_err(|error| format!("创建临时文件失败：{error}"))?;
         temp.write_all(text.as_bytes()).map_err(|error| format!("写入失败：{error}"))?;
         temp.as_file().sync_all().map_err(|error| format!("落盘失败：{error}"))?;
-        temp.persist(self.path_for(&file.id))
-            .map_err(|error| format!("替换会话文件失败：{}", error.error))?;
+        temp.persist(path).map_err(|error| format!("替换会话文件失败：{}", error.error))?;
         Ok(())
     }
 
@@ -199,10 +217,11 @@ impl SessionStore {
         };
         let mut summaries: Vec<SessionSummary> = entries
             .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
             .filter_map(|entry| {
-                let text = fs::read_to_string(entry.path()).ok()?;
-                let file: SessionFile = serde_json::from_str(&text).ok()?;
+                let name = entry.file_name();
+                let id = name.to_str()?.strip_suffix(".json")?;
+                let file = self.load(id).ok()?;
                 let message_count = file.message_count();
                 Some(SessionSummary {
                     id: file.id,
@@ -231,7 +250,7 @@ impl SessionStore {
 
     /// 删除会话。
     pub fn delete(&self, id: &str) -> Result<(), String> {
-        fs::remove_file(self.path_for(id)).map_err(|error| format!("删除会话失败：{error}"))
+        fs::remove_file(self.path_for(id)?).map_err(|error| format!("删除会话失败：{error}"))
     }
 }
 
@@ -276,11 +295,11 @@ mod tests {
         let mut older = store.create(None, None).expect("create");
         older.title = "旧".into();
         older.updated_at = 10;
-        store.save(&mut older).expect("save");
+        store.write(&older, &store.path_for(&older.id).unwrap()).expect("save");
         let mut newer = store.create(None, None).expect("create");
         newer.title = "新".into();
         newer.updated_at = 20;
-        store.save(&mut newer).expect("save");
+        store.write(&newer, &store.path_for(&newer.id).unwrap()).expect("save");
 
         let list = store.list();
 
@@ -293,10 +312,37 @@ mod tests {
     fn corrupt_files_are_skipped() {
         let store = store("corrupt");
         fs::create_dir_all(store.root()).expect("root");
-        fs::write(store.path_for("broken"), "not json").expect("write");
+        let id = SessionFile::new(None, None).id;
+        fs::write(store.path_for(&id).unwrap(), "not json").expect("write");
 
         assert!(store.list().is_empty());
-        assert!(store.load("broken").is_err());
+        assert!(store.load(&id).is_err());
+    }
+
+    #[test]
+    fn a_session_must_match_its_file_name() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(root.path());
+        let file = store.create(None, None).unwrap();
+        let other = SessionFile::new(None, None).id;
+        fs::rename(store.path_for(&file.id).unwrap(), store.path_for(&other).unwrap()).unwrap();
+
+        assert!(store.load(&other).is_err());
+        assert!(store.list().is_empty());
+        assert!(store.path_for("not-a-session-id").is_err());
+    }
+
+    #[test]
+    fn failed_replace_preserves_update_time() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(root.path());
+        let mut file = SessionFile::new(None, None);
+        file.updated_at = 1;
+        fs::create_dir(store.path_for(&file.id).unwrap()).unwrap();
+
+        assert!(store.save(&mut file).is_err());
+        assert_eq!(file.updated_at, 1);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[test]
