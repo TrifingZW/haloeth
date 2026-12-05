@@ -355,7 +355,7 @@ impl Render for RemotePage {
             })
             .collect();
 
-        let pairing = self.token.clone().map(|token| self.pairing_string(token.as_ref(), cx));
+        let pairing = self.token.as_ref().and_then(|token| self.pairing_string(token, tls, cx));
 
         v_flex()
             .id("remote-panel")
@@ -448,6 +448,18 @@ impl Render for RemotePage {
                             .on_click(cx.listener(|this, _, window, cx| this.add_device(window, cx))),
                     ),
             )
+            .when(tls && self.token.is_some() && pairing.is_none(), |this| {
+                this.child(
+                    div()
+                        .id("remote-pairing-pending")
+                        .role(Role::Status)
+                        .test_support()
+                        .aria_label("TLS 服务尚未就绪")
+                        .text_xs()
+                        .text_color(muted)
+                        .child("TLS 服务尚未就绪"),
+                )
+            })
             .when_some(pairing, |this, pairing| {
                 let qr = render_qr(&pairing, cx);
                 this.child(
@@ -524,8 +536,11 @@ impl Render for RemotePage {
 impl RemotePage {
     /// 二维码内容：自定义 scheme，原生客户端按协议文档解析。
     ///
-    /// TLS 启用且证书就绪时追加证书指纹 `fp`，客户端据此钉扎。
-    fn pairing_string(&self, token: &str, cx: &App) -> String {
+    /// TLS 模式须等监听就绪并取得证书指纹，才可展示配对地址。
+    fn pairing_string(&self, token: &str, tls: bool, cx: &App) -> Option<String> {
+        if tls && (self.endpoint.is_none() || self.fingerprint.is_none()) {
+            return None;
+        }
         let (host, port) = match &self.endpoint {
             Some((host, port)) => (host.clone(), port.to_string()),
             None => (
@@ -533,12 +548,12 @@ impl RemotePage {
                 self.port.read(cx).value().trim().to_owned(),
             ),
         };
-        match &self.fingerprint {
+        Some(match self.fingerprint.as_deref().filter(|_| tls) {
             Some(fingerprint) => {
                 format!("haloeth://pair?host={host}&port={port}&token={token}&fp={fingerprint}")
             }
             None => format!("haloeth://pair?host={host}&port={port}&token={token}"),
-        }
+        })
     }
 }
 

@@ -378,7 +378,10 @@ async fn remote_preferences_page_manages_devices(cx: &mut TestAppContext) {
 
     cx.update_window(prefs, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.find("remote-qr").visible(), "配对后显示二维码");
+        assert!(window.find("remote-pairing-pending").visible(), "TLS 未就绪时显示等待状态");
+        window.click("remote-tls", cx);
+        window.render_frame(cx);
+        assert!(window.find("remote-qr").visible(), "明文模式可预先生成配对信息");
         let pairing = window.find("remote-pairing").label().unwrap_or_default().to_owned();
         assert!(pairing.starts_with("haloeth://pair?"), "配对串使用自定义 scheme：{pairing}");
     })
