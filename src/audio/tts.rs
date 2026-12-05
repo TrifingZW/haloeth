@@ -163,7 +163,11 @@ fn worker(receiver: std::sync::mpsc::Receiver<Command>) {
                     }
                 }
                 AudioBackend::Cloud => match synthesize(&settings, &text) {
-                    Ok(bytes) => {
+                    Ok(mut bytes) => {
+                        if let Err(error) = super::wav::normalize_wav(&mut bytes) {
+                            tracing::warn!("云端语音格式无效：{error}");
+                            continue;
+                        }
                         unsafe {
                             // 先停止上一段，再替换临时文件。
                             let _ = PlaySoundW(PCWSTR::null(), None, SND_PURGE);
@@ -174,8 +178,7 @@ fn worker(receiver: std::sync::mpsc::Receiver<Command>) {
                         }
                         let path = std::env::temp_dir()
                             .join(format!("haloeth-tts-{}.wav", std::process::id()));
-                        let fixed = normalize_wav(&bytes).unwrap_or_else(|| bytes.clone());
-                        if let Err(error) = std::fs::write(&path, &fixed) {
+                        if let Err(error) = std::fs::write(&path, &bytes) {
                             tracing::warn!("写入临时音频失败：{error}");
                             continue;
                         }
@@ -292,40 +295,6 @@ pub(crate) fn synthesize(settings: &TtsSettings, text: &str) -> Result<Vec<u8>, 
     response.bytes().map(|bytes| bytes.to_vec()).map_err(|error| error.to_string())
 }
 
-/// 修正 WAV 头里不可信的长度字段。
-///
-/// 百炼返回的 WAV 把 RIFF 与 data 长度写成 `0x7FFFFFFF`，Windows 的
-/// `PlaySound` 会因此拒绝播放；这里按实际字节数重写这两个字段。
-pub(crate) fn normalize_wav(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
-    }
-    let mut output = bytes.to_vec();
-    let riff_len = (bytes.len() - 8) as u32;
-    output[4..8].copy_from_slice(&riff_len.to_le_bytes());
-    // 找到 data 块并修正其长度。
-    let mut offset = 12;
-    while offset + 8 <= bytes.len() {
-        let id = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]) as usize;
-        if id == b"data" {
-            let available = bytes.len().saturating_sub(offset + 8) as u32;
-            output[offset + 4..offset + 8].copy_from_slice(&available.to_le_bytes());
-            return Some(output);
-        }
-        if size == 0 || offset + 8 + size > bytes.len() {
-            break;
-        }
-        offset += 8 + size + (size & 1);
-    }
-    Some(output)
-}
-
 /// 服务根地址（scheme + host）。
 fn service_root(endpoint: &str) -> String {
     let trimmed = endpoint.trim_end_matches('/');
@@ -342,29 +311,6 @@ fn service_root(endpoint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wav_lengths_are_rewritten() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&0x7fff_ffffu32.to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt ");
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&24_000u32.to_le_bytes());
-        bytes.extend_from_slice(&48_000u32.to_le_bytes());
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(&16u16.to_le_bytes());
-        bytes.extend_from_slice(b"data");
-        bytes.extend_from_slice(&0x7fff_ffffu32.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 8]);
-
-        let fixed = normalize_wav(&bytes).expect("wav");
-        assert_eq!(u32::from_le_bytes(fixed[4..8].try_into().unwrap()), bytes.len() as u32 - 8);
-        assert_eq!(u32::from_le_bytes(fixed[40..44].try_into().unwrap()), 8);
-        assert!(normalize_wav(b"not a wav").is_none());
-    }
 
     #[test]
     fn configuration_requires_a_backend() {

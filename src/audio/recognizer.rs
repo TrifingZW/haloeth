@@ -139,13 +139,13 @@ impl RecognitionSession for CloudSession {
     }
 
     fn finish(&mut self, cx: &mut App) {
-        let wav = crate::audio::wav::encode_pcm16(&self.samples, 16_000, 1);
         let sink = self.sink.clone();
-        let config = self.config.clone();
         if self.samples.is_empty() {
             sink.finish(cx);
             return;
         }
+
+        let config = self.config.clone();
 
         let Some(runtime) = config.runtime.clone() else {
             sink.error(
@@ -154,10 +154,12 @@ impl RecognitionSession for CloudSession {
             );
             return;
         };
+        let samples = std::mem::take(&mut self.samples);
         cx.spawn(async move |cx| {
-            let task = cx
-                .background_executor()
-                .spawn(async move { runtime.block_on(transcribe(&config, wav)) });
+            let task = cx.background_executor().spawn(async move {
+                let wav = crate::audio::wav::encode_pcm16(&samples, 16_000, 1)?;
+                runtime.block_on(transcribe(&config, wav))
+            });
             let result = task.await;
             cx.update(|cx| match result {
                 Ok(text) if !text.trim().is_empty() => {
