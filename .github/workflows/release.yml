@@ -1,0 +1,200 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  BINARY_NAME: haloeth
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            pkg-config libasound2-dev libfontconfig1-dev libwayland-dev \
+            libxkbcommon-x11-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: verify
+
+      - name: Check tag matches crate version
+        if: github.ref_type == 'tag'
+        run: |
+          crate_version="$(cargo pkgid --locked -p "${BINARY_NAME}" | sed 's/.*#//')"
+          if [[ "${GITHUB_REF_NAME}" != "v${crate_version}" ]]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match ${BINARY_NAME} ${crate_version} in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets
+
+      - name: Run tests
+        run: cargo test --locked --workspace
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            pkg-config libasound2-dev libfontconfig1-dev libwayland-dev \
+            libxkbcommon-x11-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Resolve package version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            version="ci-${GITHUB_SHA::7}"
+          fi
+          echo "value=${version//\//-}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build release binary
+        run: cargo build --locked --release --bin "${BINARY_NAME}" --target ${{ matrix.target }}
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          exe=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            exe=".exe"
+          fi
+
+          package="${BINARY_NAME}-${VERSION}-${{ matrix.target }}"
+          stage="target/packaging/${package}"
+          mkdir -p "${stage}" dist
+          cp "target/${{ matrix.target }}/release/${BINARY_NAME}${exe}" "${stage}/"
+          cp -R assets "${stage}/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "${stage}/"
+
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            archive="${package}.zip"
+            (cd target/packaging && 7z a -tzip "../../dist/${archive}" "${package}" > /dev/null)
+          else
+            archive="${package}.tar.gz"
+            tar -czf "dist/${archive}" -C target/packaging "${package}"
+          fi
+
+          cd dist
+
+          if command -v sha256sum > /dev/null 2>&1; then
+            sha256sum "${archive}" > "${archive}.sha256"
+          else
+            shasum -a 256 "${archive}" > "${archive}.sha256"
+          fi
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: ${{ env.BINARY_NAME }}-*
+          merge-multiple: true
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          notes=(--generate-notes)
+          if [[ "${tag}" == *-* ]]; then
+            notes+=(--prerelease)
+          fi
+
+          if draft="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq '.draft' 2>/dev/null)"; then
+            :
+          else
+            draft=true
+            gh release create "${tag}" --draft --title "${tag}" --verify-tag "${notes[@]}"
+          fi
+
+          gh release upload "${tag}" dist/* --clobber
+
+          if [[ "${draft}" == "true" ]]; then
+            gh release edit "${tag}" --draft=false
+          fi
