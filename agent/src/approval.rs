@@ -1058,6 +1058,13 @@ mod tests {
         dunce::canonicalize(&dir).expect("temp dir should canonicalize")
     }
 
+    /// 构造授权目录之外、在 Windows 与 Unix 上都是绝对路径的文件。
+    ///
+    /// 不要用 `C:/...` 之类的写法：它在 Unix 上是相对路径，会被基准目录解析到授权范围之内。
+    fn outside_grant(root: &Path, name: &str) -> PathBuf {
+        root.parent().expect("grant root has a parent").join(name)
+    }
+
     fn file_tool(access: Access) -> ToolSpec {
         ToolSpec::new("write_file", "Writes a file.", InputType::String)
             .input("path", InputSpec::new(InputType::String, "Target path."))
@@ -1285,10 +1292,11 @@ mod tests {
         policy.grants.push(DirectoryGrant::new(&root, Access::Write));
         let gate = std::sync::Arc::new(PolicyGate::new(policy, handle.clone(), Some(sender)));
         let spec = file_tool(Access::Write);
+        let outside = outside_grant(&root, "hosts.txt");
         let call = ToolCall {
             id: "call_1".into(),
             name: "write_file".into(),
-            arguments: serde_json::json!({ "path": "C:/Windows/System32/drivers/etc/hosts" }),
+            arguments: serde_json::json!({ "path": outside.to_string_lossy() }),
         };
 
         let deciding = tokio::spawn({
@@ -1313,6 +1321,7 @@ mod tests {
         let root = temp_dir("model-outside");
         let mut policy = policy(ApprovalMode::Model);
         policy.grants.push(DirectoryGrant::new(&root, Access::Write));
+        let outside = outside_grant(&root, "notes.txt");
         let gate = PolicyGate::new(policy, ApprovalHandle::new(), None)
             .with_reviewer(Box::new(Reviewer(r#"{"decision":"allow"}"#)));
 
@@ -1322,7 +1331,7 @@ mod tests {
                 &ToolCall {
                     id: "call_1".into(),
                     name: "write_file".into(),
-                    arguments: serde_json::json!({ "path": "C:/Windows/Temp/notes.txt" }),
+                    arguments: serde_json::json!({ "path": outside.to_string_lossy() }),
                 },
             )
             .await;
