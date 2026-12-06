@@ -6,7 +6,7 @@ members = ["agent", "remote"]
 authors = ["TrifingZW <email@gmail.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-version = "0.2.1"
+version = "0.2.2"
 
 [workspace.dependencies]
 async-trait = "0.1.92"
