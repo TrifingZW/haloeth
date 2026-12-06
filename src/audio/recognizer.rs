@@ -268,7 +268,8 @@ fn service_root(endpoint: &str) -> String {
     }
 }
 
-#[cfg(test)]
+/// 语音播报只在 Windows 可用，这个实网往返测试也只在 Windows 编译。
+#[cfg(all(test, windows))]
 mod tests {
     use super::{CloudConfig, dashscope_transcribe};
     use crate::audio::tts::{TtsSettings, synthesize};
