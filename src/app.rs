@@ -508,7 +508,7 @@ impl Haloeth {
         let window_size = size(px(960.), px(640.));
         let options = WindowOptions {
             // 居中于主窗口所在的屏幕，而不是主窗口本身。
-            window_bounds: Some(WindowBounds::centered(window_size, cx)),
+            window_bounds: Some(WindowBounds::centered(None, window_size, cx)),
             window_min_size: Some(size(px(720.), px(520.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("偏好设置".into()),
@@ -634,7 +634,7 @@ impl Haloeth {
         cx: &mut Context<Self>,
     ) {
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(900.), px(700.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(900.), px(700.)), cx)),
             window_min_size: Some(size(px(480.), px(360.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("图片".into()),

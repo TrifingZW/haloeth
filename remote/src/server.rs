@@ -421,18 +421,24 @@ fn run(
             shutdown_handle.graceful_shutdown(Some(Duration::from_secs(5)));
         });
         let outcome = match tls {
-            Some(config) => {
-                axum_server::from_tcp_rustls(listener, config)
-                    .handle(handle)
-                    .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-                    .await
-            }
-            None => {
-                axum_server::from_tcp(listener)
-                    .handle(handle)
-                    .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-                    .await
-            }
+            Some(config) => match axum_server::from_tcp_rustls(listener, config) {
+                Ok(server) => {
+                    server
+                        .handle(handle)
+                        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                        .await
+                }
+                Err(error) => Err(error),
+            },
+            None => match axum_server::from_tcp(listener) {
+                Ok(server) => {
+                    server
+                        .handle(handle)
+                        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                        .await
+                }
+                Err(error) => Err(error),
+            },
         };
         if let Err(error) = outcome {
             tracing::warn!("远程服务退出：{error}");

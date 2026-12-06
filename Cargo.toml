@@ -11,19 +11,19 @@ version = "0.2.0"
 [workspace.dependencies]
 async-trait = "0.1.92"
 axum = { version = "0.8", features = ["multipart", "ws"] }
-axum-server = { version = "0.7", features = ["tls-rustls"] }
-futures-util = "0.3.31"
-gpui-kit = "0.10.0"
-rcgen = "0.13"
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+futures-util = "0.3.34"
+gpui-kit = "0.12.0"
+rcgen = "0.14"
 reqwest = "0.13.5"
-rmcp = { version = "3.10.0", default-features = false }
+rmcp = { version = "3.12.1", default-features = false }
 rustls = "0.23"
 rustls-pemfile = "2.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 tokio = "1.54.1"
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 tracing = "0.1.44"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
@@ -38,21 +38,23 @@ version.workspace = true
 agent = { path = "agent" }
 async-trait.workspace = true
 chrono = "0.4.45"
+# 必须与 gpui-component 使用的 cpal 保持一致（0.15），
+# 否则两个 alsa-sys 版本会因 links = "alsa" 冲突导致无法解析依赖。
 cpal = "0.15.3"
 directories = "6.0.0"
 gpui-kit = { workspace = true, features = ["speech"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
-qrcode = { version = "0.14.1", default-features = false }
+qrcode = { version = "0.15.0", default-features = false }
 remote = { path = "remote" }
 reqwest = { workspace = true, features = ["blocking", "multipart"] }
 rfd = "0.18.0"
 serde.workspace = true
 serde_json.workspace = true
-smallvec = "1.16.5"
+smallvec = "1.16.6"
 smol = "2.0.2"
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
-toml = "1.2.1"
+toml = "1.2.3"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid.workspace = true
@@ -65,7 +67,7 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 embed-resource = "=3.0.12"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
