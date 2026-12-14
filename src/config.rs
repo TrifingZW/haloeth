@@ -1,15 +1,17 @@
 //! 运行配置：提供商、模型目录与当前模型。
 //!
-//! 载入顺序为：配置文件 → 环境变量 → 空配置，即界面中保存过的设置优先。
+//! 仅在配置文件缺失时从环境变量或空配置启动；读取失败时保留原件并暂停保存。
 //! 密钥仅存放于本机配置文件与内存，不写入版本库；配置文件为 **TOML** 明文。
 //!
 //! 当前选择是「提供商 + 模型」一个整体：提供商由所选模型所属关系推出，
 //! 因此浏览提供商不会改变运行所用的凭证。
 
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use agent::approval::ApprovalMode;
-use agent::model::{Modality, Protocol};
+use agent::model::{Modality, ModelLimits, Protocol};
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// **API** 密钥的环境变量名。
@@ -45,34 +47,24 @@ pub struct ProviderPreset {
 /// 预设附带的媒体模型（图片 / 视频输出）。
 fn preset_media_models(name: &str) -> Vec<ModelEntry> {
     let image = |model: &str| ModelEntry {
-        name: model.to_owned(),
-        enabled: true,
-        input: vec![Modality::Text],
         output: vec![Modality::Image],
+        ..ModelEntry::text(model)
     };
     let video = |model: &str| ModelEntry {
-        name: model.to_owned(),
-        enabled: true,
-        input: vec![Modality::Text],
         output: vec![Modality::Video],
+        ..ModelEntry::text(model)
     };
     let vision = |model: &str| ModelEntry {
-        name: model.to_owned(),
-        enabled: true,
         input: vec![Modality::Text, Modality::Image],
-        output: vec![Modality::Text],
+        ..ModelEntry::text(model)
     };
     let asr = |model: &str| ModelEntry {
-        name: model.to_owned(),
-        enabled: true,
         input: vec![Modality::Audio],
-        output: vec![Modality::Text],
+        ..ModelEntry::text(model)
     };
     let tts = |model: &str| ModelEntry {
-        name: model.to_owned(),
-        enabled: true,
-        input: vec![Modality::Text],
         output: vec![Modality::Audio],
+        ..ModelEntry::text(model)
     };
     match name {
         "智谱" => vec![image("cogview-3-flash"), image("cogview-4")],
@@ -223,7 +215,7 @@ pub struct Provider {
     /// 附加请求头；同名时覆盖默认头。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub headers: std::collections::BTreeMap<String, String>,
-    /// 合并进请求体的额外字段，最后写入、优先级最高。
+    /// 合并进请求体的额外字段；仍受模型输出上限和禁用工具策略约束。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub extra_body: std::collections::BTreeMap<String, serde_json::Value>,
     /// 生成的最大 Token 数；仅 Anthropic 使用。
@@ -231,7 +223,7 @@ pub struct Provider {
     pub max_tokens: Option<u32>,
 }
 
-/// 一个模型条目：名称与它支持的输入 / 输出模态。
+/// 一个模型条目：名称、输入 / 输出模态和 Token 限制。
 #[derive(Clone, PartialEq, Eq, Serialize, Debug)]
 pub struct ModelEntry {
     /// 模型标识。
@@ -245,6 +237,9 @@ pub struct ModelEntry {
     /// 支持的输出模态；空表示文本。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output: Vec<Modality>,
+    /// 模型的上下文窗口与输出上限；旧配置缺省时均未知。
+    #[serde(default, skip_serializing_if = "ModelLimits::is_unknown")]
+    pub limits: ModelLimits,
 }
 
 impl ModelEntry {
@@ -255,6 +250,7 @@ impl ModelEntry {
             enabled: true,
             input: vec![Modality::Text],
             output: vec![Modality::Text],
+            limits: ModelLimits::default(),
         }
     }
 
@@ -301,6 +297,8 @@ enum RawModelEntry {
         input: Vec<Modality>,
         #[serde(default)]
         output: Vec<Modality>,
+        #[serde(default)]
+        limits: ModelLimits,
     },
 }
 
@@ -313,11 +311,13 @@ impl<'de> Deserialize<'de> for ModelEntry {
                 enabled,
                 input,
                 output,
+                limits,
             } => Self {
                 name,
                 enabled,
                 input: normalise_modalities(&input),
                 output: normalise_modalities(&output),
+                limits,
             },
         })
     }
@@ -393,9 +393,55 @@ impl std::fmt::Debug for Provider {
     }
 }
 
+/// 配置读取失败的原因；不保存解析器原文，以免将密钥或请求头带入界面和日志。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigLoadError {
+    /// 无法定位配置目录，不视为首次启动。
+    NoDirectory,
+    /// 文件存在但不可读，或无法确认文件缺失。
+    Read {
+        path: PathBuf,
+        kind: io::ErrorKind,
+    },
+    /// TOML 语法或字段类型不正确；位置为从零开始的字节偏移。
+    InvalidToml {
+        path: PathBuf,
+        offset: Option<usize>,
+    },
+}
+
+impl std::fmt::Display for ConfigLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoDirectory => {
+                f.write_str("找不到配置目录，请检查 APPDATA、XDG_CONFIG_HOME 或 HOME")
+            }
+            Self::Read {
+                path,
+                kind,
+            } => write!(f, "无法读取配置 {}：{kind}", path.display()),
+            Self::InvalidToml {
+                path,
+                offset,
+            } => {
+                write!(f, "配置 {} 的 TOML 格式或字段无效", path.display())?;
+                if let Some(offset) = offset {
+                    write!(f, "（字节偏移 {offset}）")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigLoadError {}
+
 /// 运行配置：提供商列表与当前模型。
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
+    /// 仅属于本次读取，随草稿克隆，不属于 TOML 或导入导出格式。
+    #[serde(skip)]
+    load_error: Option<ConfigLoadError>,
     /// 全部提供商。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<Provider>,
@@ -405,6 +451,9 @@ pub struct Config {
     /// 当前模型标识。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_model: Option<String>,
+    /// 是否在上下文预算不足时自动压缩；默认关闭。
+    #[serde(default)]
+    pub auto_compact: bool,
     /// 审核设置。
     #[serde(default)]
     pub approval: ApprovalConfig,
@@ -1228,6 +1277,7 @@ impl std::fmt::Debug for Config {
             .field("providers", &self.providers)
             .field("active_provider", &self.active_provider)
             .field("active_model", &self.active_model)
+            .field("auto_compact", &self.auto_compact)
             .field("approval", &self.approval)
             .field("search", &self.search)
             .field("tools", &self.tools)
@@ -1241,14 +1291,96 @@ impl std::fmt::Debug for Config {
 }
 
 impl Config {
-    /// 载入配置：配置文件优先，其次由环境变量回退，最后为空配置。
+    /// 兼容启动入口。出错时返回受保护的空配置，可用 [`Self::load_error`] 展示原因。
     pub fn load() -> Self {
-        let mut config = match config_path().and_then(|path| read(&path)) {
-            Some(config) => config,
-            None => Self::from_env(),
-        };
+        Self::try_load().unwrap_or_else(Self::protected)
+    }
+
+    /// 重新读取，不写盘。修复原件/权限，或备份并移走原件后再调用；仅在成功时替换活动配置。
+    pub fn try_load() -> Result<Self, ConfigLoadError> {
+        Self::try_load_from(config_path().as_deref(), Self::from_env)
+    }
+
+    fn try_load_from(
+        path: Option<&Path>,
+        on_missing: impl FnOnce() -> Self,
+    ) -> Result<Self, ConfigLoadError> {
+        let mut config =
+            read_if_present(path.ok_or(ConfigLoadError::NoDirectory)?)?.unwrap_or_else(on_missing);
         config.normalise();
-        config
+        Ok(config)
+    }
+
+    fn protected(error: ConfigLoadError) -> Self {
+        Self {
+            load_error: Some(error),
+            ..Self::default()
+        }
+    }
+
+    /// 只读启动的原因；旧草稿不会因另一次成功读取而自动解锁。
+    pub fn load_error(&self) -> Option<&ConfigLoadError> {
+        self.load_error.as_ref()
+    }
+
+    fn ensure_writable(&self) -> io::Result<()> {
+        match self.load_error() {
+            Some(error) => Err(io::Error::other(format!("配置已暂停保存：{error}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// 解析独立的 JSON 偏好候选，不改动当前配置或磁盘。导入不是解除写保护的操作。
+    pub fn import_candidate(&self, json: &str) -> io::Result<Self> {
+        self.ensure_writable()?;
+        // 仅对导入严格检查顶层字段；不把不认识的 JSON 当成一份空配置。
+        #[derive(Deserialize)]
+        struct Import {
+            #[serde(flatten)]
+            config: Config,
+            #[serde(flatten)]
+            unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+        }
+        let imported: Import = serde_json::from_str(json).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "偏好 JSON 格式或字段无效（第 {} 行，第 {} 列）",
+                    error.line(),
+                    error.column()
+                ),
+            )
+        })?;
+        if !imported.unknown.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "偏好 JSON 含有不支持的顶层字段",
+            ));
+        }
+        let mut candidate = imported.config;
+        let mut names = std::collections::BTreeSet::new();
+        for provider in &candidate.providers {
+            let name = provider.name.trim();
+            if name.is_empty() || !names.insert(name) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "提供商名称为空或重复"));
+            }
+        }
+        let sessions_dir = candidate.storage.sessions_dir.trim();
+        if !sessions_dir.is_empty() && !Path::new(sessions_dir).is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "会话目录必须是一个已存在的目录",
+            ));
+        }
+        if candidate.skills.dirs.iter().any(|dir| !Path::new(dir.trim()).is_dir()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Skill 目录不存在"));
+        }
+        candidate.normalise();
+        // 例如额外请求体中的 JSON null 不能用 TOML 无损表示。
+        if toml::from_str::<Self>(&candidate.to_toml()?).ok().as_ref() != Some(&candidate) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "偏好无法完整保存为 TOML"));
+        }
+        Ok(candidate)
     }
 
     /// 以环境变量构造回退配置；未设置密钥时为空配置。
@@ -1473,6 +1605,9 @@ impl Config {
         if self.provider_named(&provider.name).is_some() {
             return Err(format!("提供商「{}」已存在", provider.name));
         }
+        for entry in &provider.models {
+            entry.limits.validate()?;
+        }
         self.providers.push(provider);
         self.normalise();
         Ok(())
@@ -1548,6 +1683,32 @@ impl Config {
         self.normalise();
     }
 
+    /// 更新指定模型的限制，不切换当前选择。传入默认值可清除限制。
+    ///
+    /// # Errors
+    ///
+    /// 提供商或模型不存在、输出上限超过窗口时返回错误，原配置保持不变。
+    pub fn set_model_limits(
+        &mut self,
+        provider: &str,
+        model: &str,
+        limits: ModelLimits,
+    ) -> Result<(), String> {
+        limits.validate()?;
+        let target = self
+            .providers
+            .iter_mut()
+            .find(|entry| entry.name == provider)
+            .ok_or_else(|| format!("提供商「{provider}」不存在"))?;
+        let entry = target
+            .models
+            .iter_mut()
+            .find(|entry| entry.name == model)
+            .ok_or_else(|| format!("模型「{model}」不在提供商「{provider}」的目录中"))?;
+        entry.limits = limits;
+        Ok(())
+    }
+
     /// 从指定提供商删除模型标识并规整选择。
     pub fn remove_model(&mut self, provider: &str, model: &str) {
         if let Some(target) = self.providers.iter_mut().find(|entry| entry.name == provider) {
@@ -1559,7 +1720,7 @@ impl Config {
     /// 替换指定服务商的模型目录（拉取结果）并规整选择。
     pub fn replace_models(&mut self, provider: &str, models: Vec<String>) {
         if let Some(target) = self.providers.iter_mut().find(|entry| entry.name == provider) {
-            // 保留已有模型的模态设置，新出现的模型按文本处理。
+            // 保留已有模型的启用状态、模态和限制，新出现的模型按文本处理。
             let existing: std::collections::BTreeMap<String, ModelEntry> =
                 target.models.iter().map(|entry| (entry.name.clone(), entry.clone())).collect();
             target.models = models
@@ -1590,20 +1751,78 @@ impl Config {
         Ok(())
     }
 
-    /// 写入指定路径。
-    fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let text = toml::to_string(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, format!("{}\n", text.trim_end()))
+    fn to_toml(&self) -> io::Result<String> {
+        toml::to_string(self)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "配置无法表示为 TOML"))
+    }
+
+    /// 写入指定路径；先在同目录完整写入并同步，再替换仍然可读的原件。
+    fn save_to(&self, path: &Path) -> io::Result<()> {
+        self.ensure_writable()?;
+        let text = self.to_toml()?;
+        replace_config(path, |file| writeln!(file, "{}", text.trim_end()))
     }
 }
 
-/// 读取配置文件；文件缺失或格式错误时按未配置处理。
-fn read(path: &Path) -> Option<Config> {
-    let text = std::fs::read_to_string(path).ok()?;
-    toml::from_str(&text).ok()
+fn replace_config(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let existing = config_target(path).map_err(io::Error::other)?;
+    let target = existing.as_deref().unwrap_or(path);
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    // 即使旧草稿启动时正常，也不要盖掉现在已损坏或不可读的目标。
+    if existing.is_some() {
+        read(target).map_err(io::Error::other)?;
+        temp.persist(target)
+    } else {
+        temp.persist_noclobber(target)
+    }
+    .map(|_| ())
+    .map_err(|error| error.error)
+}
+
+fn read(path: &Path) -> Result<Config, ConfigLoadError> {
+    let text = fs::read_to_string(path).map_err(|error| ConfigLoadError::Read {
+        path: path.to_owned(),
+        kind: error.kind(),
+    })?;
+    toml::from_str(&text).map_err(|error| ConfigLoadError::InvalidToml {
+        path: path.to_owned(),
+        offset: error.span().map(|span| span.start),
+    })
+}
+
+/// 只把缺失的目录项当作首次启动。有效链接沿用原目标；不要覆盖链接或打开管道等特殊文件。
+fn config_target(path: &Path) -> Result<Option<PathBuf>, ConfigLoadError> {
+    let failed = |kind| ConfigLoadError::Read {
+        path: path.to_owned(),
+        kind,
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error.kind())),
+    };
+    let (target, meta) = if meta.is_symlink() {
+        let target = fs::canonicalize(path).map_err(|error| failed(error.kind()))?;
+        let meta = fs::metadata(&target).map_err(|error| failed(error.kind()))?;
+        (target, meta)
+    } else {
+        (path.to_owned(), meta)
+    };
+    if !meta.is_file() {
+        return Err(failed(io::ErrorKind::InvalidInput));
+    }
+    Ok(Some(target))
+}
+
+fn read_if_present(path: &Path) -> Result<Option<Config>, ConfigLoadError> {
+    config_target(path)?.as_deref().map(read).transpose()
 }
 
 /// 用户主目录。
@@ -1640,6 +1859,173 @@ mod tests {
         let mut provider = Provider::new(name, "https://example.com/v1", "secret");
         provider.models = models.iter().map(|model| ModelEntry::text(*model)).collect();
         provider
+    }
+
+    #[test]
+    fn only_a_missing_config_uses_the_startup_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("new").join(CONFIG_FILE);
+        let config = Config::try_load_from(Some(&path), || {
+            let mut fallback = Config::default();
+            fallback.ui.theme = ThemePreference::Dark;
+            fallback
+        })
+        .unwrap();
+        assert_eq!(config.ui.theme, ThemePreference::Dark);
+        assert!(config.load_error().is_none());
+        assert!(!path.exists());
+        config.save_to(&path).unwrap();
+        assert_eq!(Config::try_load_from(Some(&path), || panic!("不应读取环境")).unwrap(), config);
+        assert_eq!(
+            Config::try_load_from(None, || panic!("不应读取环境")).unwrap_err(),
+            ConfigLoadError::NoDirectory
+        );
+
+        fs::write(&path, [0xff]).unwrap();
+        let error = Config::try_load_from(Some(&path), || panic!("不应读取环境")).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigLoadError::Read {
+                kind: io::ErrorKind::InvalidData,
+                ..
+            }
+        ));
+        assert!(Config::protected(error).save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn broken_toml_stays_protected_until_a_fresh_successful_load() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(CONFIG_FILE);
+        let original = b"[ui]\ntheme = \"not-for-diagnostics\n";
+        fs::write(&path, original).unwrap();
+        let load = || Config::try_load_from(Some(&path), || panic!("不应读取环境"));
+        let config = load().unwrap_or_else(Config::protected);
+        let issue = config.load_error().unwrap();
+        assert!(
+            matches!(issue, ConfigLoadError::InvalidToml { path: failed, .. } if failed == &path)
+        );
+        assert!(!format!("{issue} {issue:?}").contains("not-for-diagnostics"));
+        assert!(config.providers.is_empty());
+        assert!(serde_json::to_value(&config).unwrap().get("load_error").is_none());
+
+        let mut draft = config.clone();
+        draft.ui.theme = ThemePreference::Light;
+        assert!(draft.import_candidate("{}").is_err());
+        assert!(draft.save_to(&path).is_err());
+        // 未携带只读标记的旧草稿同样不能覆盖现在已损坏的文件。
+        assert!(Config::default().save_to(&path).is_err());
+        assert!(load().is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        fs::write(&path, "[ui]\ntheme = \"dark\"\n").unwrap();
+        assert!(draft.save_to(&path).is_err());
+        let repaired = load().unwrap();
+        assert!(repaired.load_error().is_none());
+        assert_eq!(repaired.ui.theme, ThemePreference::Dark);
+        repaired.save_to(&path).unwrap();
+        assert_eq!(read(&path).unwrap(), repaired);
+    }
+
+    #[test]
+    fn config_replacement_preserves_original_on_partial_write_or_invalid_target() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(CONFIG_FILE);
+        let original = b"# keep these bytes\n[ui]\ntheme = \"light\"\n";
+        fs::write(&path, original).unwrap();
+        let result = replace_config(&path, |file| {
+            file.write_all(b"incomplete")?;
+            Err(io::Error::other("模拟写入中断"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        Config::default().save_to(&path).unwrap();
+        assert_eq!(read(&path).unwrap(), Config::default());
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"original").unwrap();
+        let error = Config::try_load_from(Some(&path), || panic!("不应读取环境")).unwrap_err();
+        assert!(matches!(error, ConfigLoadError::Read { .. }));
+        assert!(Config::default().save_to(&path).is_err());
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"original");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_config_can_be_retried_without_losing_the_original() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(CONFIG_FILE);
+        let original = b"[ui]\ntheme = \"dark\"\n";
+        fs::write(&path, original).unwrap();
+        // FILE_SHARE_READ：允许读取原件，但持有句柄期间系统会拒绝替换。
+        let reader = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        let config = Config::default();
+        assert!(config.save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap().as_slice(), original);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        drop(reader);
+        config.save_to(&path).unwrap();
+        assert_eq!(read(&path).unwrap(), config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_config_link_preserves_the_link() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("original.toml");
+        let link = root.path().join(CONFIG_FILE);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let load = || Config::try_load_from(Some(&link), || panic!("悬空链接并非缺失"));
+        assert!(load().is_err());
+        assert!(Config::default().save_to(&link).is_err());
+        assert!(!target.exists());
+
+        fs::write(&target, "[ui]\ntheme = \"light\"\n").unwrap();
+        let mut config = load().unwrap();
+        assert_eq!(config.ui.theme, ThemePreference::Light);
+        config.ui.theme = ThemePreference::Dark;
+        config.save_to(&link).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(read(&target).unwrap(), config);
+    }
+
+    #[test]
+    fn import_validates_the_whole_candidate_before_apply() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(CONFIG_FILE);
+        let mut current = Config::default();
+        current.ui.theme = ThemePreference::Light;
+        current.save_to(&path).unwrap();
+        let saved = fs::read(&path).unwrap();
+        for invalid in [
+            "{",
+            "[]",
+            r#"{"unrelated":true}"#,
+            r#"{"ui":{"theme":"not-for-diagnostics"}}"#,
+            r#"{"providers":[{"name":"p"},{"name":"p"}]}"#,
+            r#"{"providers":[{"name":"p","extra_body":{"x":null}}]}"#,
+        ] {
+            let error = current.import_candidate(invalid).unwrap_err();
+            assert!(!error.to_string().contains("not-for-diagnostics"));
+        }
+        let invalid_dir = serde_json::json!({"storage": {"sessions_dir": path}});
+        assert!(current.import_candidate(&invalid_dir.to_string()).is_err());
+        assert_eq!(current.ui.theme, ThemePreference::Light);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+
+        let json = r#"{"providers":[{"name":"p","models":["legacy"]}],"ui":{"theme":"dark"}}"#;
+        let candidate = current.import_candidate(json).unwrap();
+        assert_eq!(candidate.selection(), Some(("p", "legacy")));
+        assert_eq!(candidate.ui.theme, ThemePreference::Dark);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        candidate.save_to(&path).unwrap();
+        assert_eq!(read(&path).unwrap(), candidate);
     }
 
     #[test]
@@ -2038,28 +2424,100 @@ mod tests {
     }
 
     #[test]
+    fn legacy_models_have_unknown_limits_and_compaction_is_opt_in() {
+        let config: Config = toml::from_str(
+            r#"
+            [[providers]]
+            name = "old"
+            models = ["chat"]
+            [[providers]]
+            name = "table"
+            models = [{ name = "vision", enabled = false, input = ["image"] }]
+            "#,
+        )
+        .unwrap();
+        assert!(!Config::default().auto_compact);
+        assert!(!config.auto_compact);
+        assert_eq!(config.model_entry("old", "chat"), Some(&ModelEntry::text("chat")));
+        let vision = config.model_entry("table", "vision").unwrap();
+        assert!(!vision.enabled);
+        assert_eq!(vision.inputs(), vec![Modality::Image]);
+        assert!(vision.limits.is_unknown());
+        assert!(serde_json::to_value(vision).unwrap().get("limits").is_none());
+    }
+
+    #[test]
+    fn model_limits_survive_refresh_and_config_round_trips() {
+        let mut config = Config::default();
+        config.add_provider(provider("a", &["chat"])).unwrap();
+        let mut other = provider("b", &["chat"]);
+        other.models[0].enabled = false;
+        config.add_provider(other).unwrap();
+        config.auto_compact = true;
+        let limits = ModelLimits {
+            context_window: std::num::NonZeroU32::new(8192),
+            max_output_tokens: std::num::NonZeroU32::new(1024),
+        };
+        config.set_model_limits("b", "chat", limits).unwrap();
+        let updated = config.clone();
+        config.set_model_limits("b", "chat", limits).unwrap();
+        config.replace_models("b", vec!["chat".into()]);
+        assert_eq!(config, updated);
+        assert_eq!(config.selection(), Some(("a", "chat")));
+        assert!(config.model_entry("a", "chat").unwrap().limits.is_unknown());
+        let entry = config.model_entry("b", "chat").unwrap();
+        assert!(!entry.enabled);
+        assert_eq!(entry.limits, limits);
+        assert_eq!(toml::from_str::<Config>(&config.to_toml().unwrap()).unwrap(), config);
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(config.import_candidate(&json).unwrap(), config);
+        config.set_model_limits("b", "chat", ModelLimits::default()).unwrap();
+        assert!(config.model_entry("b", "chat").unwrap().limits.is_unknown());
+    }
+
+    #[test]
+    fn invalid_model_limits_or_missing_entries_leave_config_unchanged() {
+        let mut config = Config::default();
+        config.add_provider(provider("p", &["chat"])).unwrap();
+        let original = config.clone();
+        let invalid = ModelLimits {
+            context_window: std::num::NonZeroU32::new(16),
+            max_output_tokens: std::num::NonZeroU32::new(17),
+        };
+        assert!(config.set_model_limits("p", "chat", invalid).is_err());
+        assert!(config.set_model_limits("missing", "chat", ModelLimits::default()).is_err());
+        assert!(config.set_model_limits("p", "missing", ModelLimits::default()).is_err());
+        let mut other = provider("other", &["chat"]);
+        other.models[0].limits = invalid;
+        assert!(config.add_provider(other).is_err());
+        assert_eq!(config, original);
+        for fields in [
+            "context_window = 0",
+            "max_output_tokens = 0",
+            "context_window = 16, max_output_tokens = 17",
+        ] {
+            let text = format!("name = 'chat'\nlimits = {{ {fields} }}");
+            assert!(toml::from_str::<ModelEntry>(&text).is_err());
+        }
+    }
+
+    #[test]
     fn models_are_filtered_by_input_and_output_modalities() {
         let mut config = Config::default();
         let mut entry = Provider::new("p", "https://example.com/v1", "k");
         entry.models = vec![
             ModelEntry::text("chat"),
             ModelEntry {
-                name: "vision".into(),
-                enabled: true,
                 input: vec![Modality::Text, Modality::Image],
-                output: vec![Modality::Text],
+                ..ModelEntry::text("vision")
             },
             ModelEntry {
-                name: "painter".into(),
-                enabled: true,
-                input: vec![Modality::Text],
                 output: vec![Modality::Image],
+                ..ModelEntry::text("painter")
             },
             ModelEntry {
-                name: "speech".into(),
-                enabled: true,
                 input: vec![Modality::Audio],
-                output: vec![Modality::Text],
+                ..ModelEntry::text("speech")
             },
         ];
         config.add_provider(entry).expect("provider");

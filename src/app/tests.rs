@@ -88,11 +88,18 @@ pub(super) fn open_shell(
     cx: &mut TestAppContext,
     size: Size<Pixels>,
 ) -> (Entity<Haloeth>, AnyWindowHandle) {
-    cx.update(gpui_kit::init);
-
     let store = crate::session_store::SessionStore::new(
         std::env::temp_dir().join(format!("haloeth-ui-{}", uuid::Uuid::new_v4())),
     );
+    open_shell_in(cx, size, store)
+}
+
+pub(super) fn open_shell_in(
+    cx: &mut TestAppContext,
+    size: Size<Pixels>,
+    store: crate::session_store::SessionStore,
+) -> (Entity<Haloeth>, AnyWindowHandle) {
+    cx.update(gpui_kit::init);
     let mut built = None;
     let handle = cx.open_window(size, |window, cx| {
         let haloeth = cx.new(|cx| {
@@ -213,6 +220,16 @@ async fn wait_for_dialog_close(cx: &mut TestAppContext, handle: AnyWindowHandle)
 /// 等待确认对话框出现并等它结束入场动画
 pub(super) async fn settle_alert(cx: &mut TestAppContext, handle: AnyWindowHandle) {
     cx.wait_for(handle, Duration::from_secs(1), |window, _| window.try_find("ok").is_some()).await;
+    std::thread::sleep(Duration::from_millis(200));
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).expect("the window is open");
+}
+
+/// 退出确认框使用自定义按钮，没有默认「确定」。
+async fn settle_exit_alert(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    cx.wait_for(handle, Duration::from_secs(1), |window, _| {
+        window.try_find("exit-retry").is_some()
+    })
+    .await;
     std::thread::sleep(Duration::from_millis(200));
     cx.update_window(handle, |_, window, cx| window.render_frame(cx)).expect("the window is open");
 }
@@ -997,8 +1014,16 @@ async fn usage_accumulates_per_model(cx: &mut TestAppContext) {
     });
     // 重新打开会话后用量仍然保留
     let id = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
-    cx.update(|cx| haloeth.update(cx, Haloeth::save_active));
-    let saved = cx.update(|cx| haloeth.read(cx).store.load(&id).expect("load"));
+    let store = cx.update(|cx| haloeth.read(cx).store.clone());
+    let path = store.root().join(format!("{id}.json"));
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(cx.update(|cx| haloeth.update(cx, Haloeth::save_active)).is_err());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    cx.update(|cx| haloeth.update(cx, Haloeth::save_active)).unwrap();
+    let saved = store.load(&id).expect("load");
     assert_eq!(saved.usage.total(), 30);
     assert_eq!(saved.usage_by_model.get("m-a").map(|usage| usage.total()), Some(30));
 }
@@ -1038,7 +1063,7 @@ async fn sessions_persist_and_switch(cx: &mut TestAppContext) {
     assert_eq!(saved.title, "第一件事", "标题取自第一条用户消息");
 
     // 新建会话后对话为空
-    cx.update(|cx| haloeth.update(cx, Haloeth::create_session));
+    cx.update(|cx| haloeth.update(cx, Haloeth::create_session)).unwrap();
     let second = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
     assert_ne!(second, first);
     cx.update(|cx| {
@@ -1046,7 +1071,7 @@ async fn sessions_persist_and_switch(cx: &mut TestAppContext) {
     });
 
     // 切回第一个会话，记录与上下文都恢复
-    cx.update(|cx| haloeth.update(cx, |haloeth, cx| haloeth.open_session(&first, cx)));
+    cx.update(|cx| haloeth.update(cx, |haloeth, cx| haloeth.open_session(&first, cx))).unwrap();
     cx.update(|cx| {
         let haloeth = haloeth.read(cx);
         assert_eq!(haloeth.active_id(), first);
@@ -1075,6 +1100,180 @@ async fn sessions_dialog_lists_the_active_session(cx: &mut TestAppContext) {
         assert!(
             dialog.find(gpui_kit::ElementId::Name(format!("session-delete:{id}").into())).visible()
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn session_dialog_blocks_switch_and_retries_the_same_snapshot(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::session_store::SessionStore::new(root.path());
+    let (haloeth, handle) = open_shell_in(cx, WINDOW_SIZE, store.clone());
+    let first = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
+    let second = store.create(None, None).unwrap();
+    let second_path = root.path().join(format!("{}.json", second.id));
+    let second_bytes = std::fs::read(&second_path).unwrap();
+    let first_path = root.path().join(format!("{first}.json"));
+    let first_bytes = std::fs::read(&first_path).unwrap();
+    std::fs::remove_file(&first_path).unwrap();
+    std::fs::create_dir(&first_path).unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        haloeth.update(cx, |haloeth, cx| {
+            haloeth.conversation.update(cx, |conversation, cx| {
+                conversation.push(crate::ui::conversation::ChatRole::User, "待保存", cx);
+            });
+            haloeth.show_sessions(window, cx);
+        });
+    })
+    .unwrap();
+    settle_dialog(cx, handle).await;
+    let open = gpui_kit::ElementId::Name(format!("session-open:{}", second.id).into());
+    cx.update_window(handle, |_, window, cx| {
+        window.within("dialog").click(open.clone(), cx);
+        window.render_frame(cx);
+        assert!(window.within("dialog").try_find("sessions-retry-save").is_some());
+        assert_eq!(haloeth.read(cx).active_id(), first);
+        assert_eq!(haloeth.read(cx).conversation.read(cx).message_count(), 1);
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&second_path).unwrap(), second_bytes);
+    assert!(first_path.is_dir());
+
+    std::fs::remove_dir(&first_path).unwrap();
+    std::fs::write(&first_path, first_bytes).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.within("dialog").click("sessions-retry-save", cx);
+        window.render_frame(cx);
+        assert!(window.within("dialog").try_find("sessions-retry-save").is_none());
+        window.within("dialog").click(open, cx);
+        assert_eq!(haloeth.read(cx).active_id(), second.id);
+    })
+    .unwrap();
+    assert_eq!(store.load(&first).unwrap().message_count(), 1);
+    assert_eq!(std::fs::read(&second_path).unwrap(), second_bytes);
+}
+
+#[gpui_kit::test]
+fn tray_switch_and_new_use_the_same_save_guard(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::session_store::SessionStore::new(root.path());
+    let (haloeth, handle) = open_shell_in(cx, WINDOW_SIZE, store.clone());
+    let first = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
+    let second = store.create(None, None).unwrap();
+    let path = root.path().join(format!("{first}.json"));
+    let original = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        haloeth.update(cx, |this, cx| {
+            this.conversation.update(cx, |conversation, cx| {
+                conversation.push(crate::ui::conversation::ChatRole::User, "待保存", cx);
+            });
+            for target in [Some(second.id.as_str()), None] {
+                this.switch_from_tray(target, window, cx);
+                assert_eq!(this.active_id(), first);
+                assert!(this.save_error.is_some());
+            }
+        });
+    })
+    .unwrap();
+    assert_eq!(store.load(&second.id).unwrap().message_count(), 0);
+    assert_eq!(store.list().len(), 1);
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, original).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        haloeth.update(cx, |this, cx| {
+            this.switch_from_tray(Some(&second.id), window, cx);
+            assert_eq!(this.active_id(), second.id);
+            assert!(this.save_error.is_none());
+        });
+    })
+    .unwrap();
+    assert_eq!(store.load(&first).unwrap().message_count(), 1);
+}
+
+async fn open_sessions(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    haloeth: &Entity<Haloeth>,
+) {
+    let haloeth = haloeth.clone();
+    cx.update_window(handle, |_, window, cx| {
+        haloeth.update(cx, |haloeth, cx| haloeth.show_sessions(window, cx));
+    })
+    .unwrap();
+    settle_dialog(cx, handle).await;
+}
+
+#[gpui_kit::test]
+async fn session_dialog_shows_empty_state_without_sessions(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::session_store::SessionStore::new(root.path());
+    let (haloeth, handle) = open_shell_in(cx, WINDOW_SIZE, store);
+    let id = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
+    std::fs::remove_file(root.path().join(format!("{id}.json"))).unwrap();
+
+    open_sessions(cx, handle, &haloeth).await;
+    cx.update_window(handle, |_, window, cx| {
+        let dialog = window.within("dialog");
+        assert!(dialog.try_find("sessions-empty").is_some());
+        assert!(dialog.try_find("sessions-list-issues").is_none());
+        window.click("sessions-close", cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn session_dialog_reports_unreadable_session_files(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::session_store::SessionStore::new(root.path());
+    let (haloeth, handle) = open_shell_in(cx, WINDOW_SIZE, store);
+    let id = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
+    let path = root.path().join(format!("{id}.json"));
+    std::fs::write(&path, br#"{"version":999}"#).unwrap();
+
+    open_sessions(cx, handle, &haloeth).await;
+    cx.update_window(handle, |_, window, cx| {
+        let dialog = window.within("dialog");
+        assert!(dialog.try_find("sessions-empty").is_none());
+        assert!(dialog.try_find("sessions-list-issues").is_some());
+        window.click("sessions-close", cx);
+    })
+    .unwrap();
+    // 读取失败不能回写或改名原始文件。
+    assert_eq!(std::fs::read(&path).unwrap(), br#"{"version":999}"#);
+}
+
+#[gpui_kit::test]
+async fn failed_exit_save_offers_retry_or_discard_and_can_be_cancelled(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let bad_root = root.path().join("blocked");
+    std::fs::write(&bad_root, b"not a directory").unwrap();
+    let store = crate::session_store::SessionStore::new(bad_root);
+    let (haloeth, handle) = open_shell_in(cx, WINDOW_SIZE, store);
+    let id = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
+    cx.update_window(handle, |_, window, cx| {
+        haloeth.update(cx, |haloeth, cx| haloeth.request_exit(window, cx));
+    })
+    .unwrap();
+    settle_exit_alert(cx, handle).await;
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.find("exit-retry").visible());
+        assert!(window.find("exit-discard").visible());
+        window.click("exit-retry", cx);
+    })
+    .unwrap();
+    settle_exit_alert(cx, handle).await;
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.find("exit-retry").visible());
+        assert!(window.find("exit-discard").visible());
+        window.click("exit-cancel", cx);
+        window.render_frame(cx);
+        assert_eq!(haloeth.read(cx).active_id(), id);
+        assert!(haloeth.read(cx).save_error.is_some());
     })
     .unwrap();
 }
@@ -1414,7 +1613,7 @@ fn new_sessions_use_the_preferred_default_model(cx: &mut TestAppContext) {
         });
     });
     cx.update_window(handle, |_, _, cx| {
-        haloeth.update(cx, Haloeth::create_session);
+        haloeth.update(cx, Haloeth::create_session).unwrap();
     })
     .unwrap();
     cx.update(|cx| {
@@ -1429,7 +1628,7 @@ fn creating_a_session_on_a_blank_conversation_is_a_noop(cx: &mut TestAppContext)
     let before = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
 
     cx.update_window(handle, |_, _, cx| {
-        haloeth.update(cx, Haloeth::create_session);
+        haloeth.update(cx, Haloeth::create_session).unwrap();
     })
     .unwrap();
     cx.update(|cx| {
@@ -2290,7 +2489,7 @@ async fn skill_form_creates_a_skill(cx: &mut TestAppContext) {
         // Skill 分页内容较长，先滚到底部再点「新建」。
         window.within("dialog").scroll(
             "settings-panel",
-            gpui_kit::ScrollDelta::Lines(point(0., -30.)),
+            gpui_kit::ScrollDelta::Lines(point(0., -200.)),
             cx,
         );
         window.render_frame(cx);

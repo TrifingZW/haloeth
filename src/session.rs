@@ -14,20 +14,20 @@ use agent::approval::{
     AllowRule, ApprovalDecision, ApprovalHandle, ApprovalPolicy, ApprovalRequest, DirectoryGrant,
     PolicyGate, allow_rule_for,
 };
-use agent::error::AgentError;
 use agent::mcp::McpServerConfig;
 use agent::memory::Step;
-use agent::metrics::Timing;
-use agent::metrics::TokenUsage;
+use agent::metrics::{RunMeter, TokenUsage, UsageLedger};
 use agent::model::openai::{HttpModelOptions, list_models};
 use agent::model::{Model, ModelBuilder};
 use agent::runtime::persist::ContextSnapshot;
+use agent::runtime::summary::SummaryCache;
 use agent::skill::{self, LoadSkillTool, Skill};
 use agent::tools::{BuiltinOptions, ImageOptions, JobOptions, SearchOptions, builtin_tools};
-use agent::{Agent, Event, Interrupt, RunResult, RunState};
+use agent::{Agent, Event, RunState};
 use gpui_kit::*;
 use serde_json::Value;
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{Config, FeatureKind, Provider};
 use crate::remote::{RemoteStatus, RemoteTap};
@@ -76,15 +76,67 @@ impl Status {
     }
 }
 
+/// 手动压缩的执行状态，仅用于界面提示。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompactState {
+    /// 尚未压缩
+    #[default]
+    Idle,
+    /// 正在压缩
+    Running,
+    /// 已生成或更新摘要
+    Done,
+    /// 历史尚不需要压缩
+    Unchanged,
+    /// 压缩失败
+    Failed,
+}
+
+impl CompactState {
+    /// 状态栏展示文本。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "未压缩",
+            Self::Running => "压缩中…",
+            Self::Done => "已压缩",
+            Self::Unchanged => "无需压缩",
+            Self::Failed => "压缩失败",
+        }
+    }
+}
+
+impl CompactState {
+    /// 远程协议中的阶段；空闲与无需压缩时不发送。
+    pub(crate) fn remote(self) -> Option<remote::proto::dto::CompactStateDto> {
+        use remote::proto::dto::CompactStateDto;
+        match self {
+            Self::Idle | Self::Unchanged => None,
+            Self::Running => Some(CompactStateDto::Running),
+            Self::Done => Some(CompactStateDto::Done),
+            Self::Failed => Some(CompactStateDto::Failed),
+        }
+    }
+}
+
+/// 每个已启动的运行只派发一次；订阅方不必从可能合并的状态通知推断结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunFinished {
+    pub(crate) session_id: String,
+    pub(crate) run_id: u64,
+    pub(crate) result: Result<RunState, String>,
+}
+
+impl EventEmitter<RunFinished> for Session {}
+
 /// 会话：持有代理与运行状态
 pub struct Session {
     config: Config,
     conversation: Entity<Conversation>,
     /// 运行时代理所在运行时，首次运行前为 [`None`]
     runtime: Option<Runtime>,
-    /// 运行期间的中断标记
-    interrupt: Option<Interrupt>,
-    /// 运行期间的审批句柄
+    /// 不随会话文件恢复的轮次编号，用于丢弃迟到事件。
+    run_id: u64,
+    /// 活动轮次的停止信号与人工审批入口。
     approval: Option<ApprovalHandle>,
     /// 挂起中的审批请求
     pending: HashMap<String, ApprovalRequest>,
@@ -94,18 +146,18 @@ pub struct Session {
     always_allow: Vec<AllowRule>,
     /// 当前会话的功能状态；键为 `tool:name` 等。
     features: std::collections::BTreeMap<String, bool>,
-    /// 会话累计 **Token** 用量
-    usage: TokenUsage,
-    /// 按模型拆分的 **Token** 用量
-    usage_by_model: std::collections::BTreeMap<String, TokenUsage>,
+    /// 本次会话的累计实耗；不从上下文步骤重算。
+    ledger: UsageLedger,
+    /// 最近一次请求的估算输入 **Token**。
+    estimate: Option<u32>,
+    /// 最近一次请求使用的上下文窗口；未知时回退配置声明。
+    window: Option<u32>,
+    /// 手动压缩状态。
+    compact: CompactState,
     /// 最近一次运行是否正常完成（用于语音播报等收尾动作）。
     last_run_ok: bool,
-    /// 本次运行使用的模型，用于用量归属。
-    run_model: Option<String>,
     /// 当前细粒度活动描述（思考、调用工具等）。
     activity: Option<String>,
-    /// 工具自身消耗的 **Token**（生成类模型），跨运行累计。
-    extra_usage: TokenUsage,
     status: Status,
     /// 当前会话标识符
     session_id: String,
@@ -123,6 +175,22 @@ pub struct Session {
     remote_tap: Option<RemoteTap>,
 }
 
+/// 一次运行或压缩所需的配置快照；准备阶段在运行时上消费。
+struct RunSetup {
+    model_options: HttpModelOptions,
+    reviewer: Option<HttpModelOptions>,
+    model_builder: Option<ModelBuilder>,
+    builtin: BuiltinOptions,
+    servers: Vec<McpServerConfig>,
+    skill_dirs: Vec<std::path::PathBuf>,
+    prefs: crate::config::FeaturePrefs,
+    features: std::collections::BTreeMap<String, bool>,
+    instructions: String,
+    workspace: Vec<DirectoryGrant>,
+    policy: ApprovalPolicy,
+    auto_compact: bool,
+}
+
 impl Session {
     /// 构造会话；此时不创建运行时与代理
     pub fn new(config: Config, conversation: Entity<Conversation>) -> Self {
@@ -132,18 +200,18 @@ impl Session {
             config,
             conversation,
             runtime: None,
-            interrupt: None,
+            run_id: 0,
             approval: None,
             pending: HashMap::new(),
             grants: Vec::new(),
             always_allow: Vec::new(),
             features: std::collections::BTreeMap::new(),
-            usage: TokenUsage::default(),
-            usage_by_model: std::collections::BTreeMap::new(),
+            ledger: UsageLedger::default(),
+            estimate: None,
+            window: None,
+            compact: CompactState::Idle,
             last_run_ok: false,
-            run_model: None,
             activity: None,
-            extra_usage: TokenUsage::default(),
             status: Status::Idle,
             session_id: String::new(),
             provider: None,
@@ -193,6 +261,7 @@ impl Session {
 
     /// 用会话文件中的状态替换当前会话；代理在下一次运行前重建。
     pub fn load_state(&mut self, file: &SessionFile, cx: &mut Context<Self>) {
+        self.retire_run(cx);
         self.session_id = file.id.clone();
         self.provider = file.provider.clone();
         self.model = file.model.clone();
@@ -200,13 +269,15 @@ impl Session {
         self.always_allow = file.rules.clone();
         self.features = file.features.clone();
         self.context = file.context.clone();
-        // 会话文件只存总量；工具用量 = 总量 − 上下文里模型步骤的用量。
-        self.extra_usage = file.usage.saturating_sub(steps_usage(&self.context.steps));
-        self.usage = file.usage;
-        self.usage_by_model = file.usage_by_model.clone();
-        self.interrupt = None;
-        self.approval = None;
-        self.pending.clear();
+        // 累计用量按存储值恢复；分模型明细缺失时保持缺失，不反向推测。
+        self.ledger = UsageLedger::restore(file.usage, file.usage_by_model.clone());
+        self.estimate = None;
+        self.window = None;
+        self.compact = if self.context.summary.is_some() {
+            CompactState::Done
+        } else {
+            CompactState::Idle
+        };
         self.status = Status::Idle;
         cx.notify();
     }
@@ -225,10 +296,12 @@ impl Session {
 
     /// 清空执行上下文、对话以外的会话状态保持不变。
     pub fn clear_context(&mut self, cx: &mut Context<Self>) {
+        self.retire_run(cx);
         self.context = ContextSnapshot::default();
-        self.usage = TokenUsage::default();
-        self.usage_by_model.clear();
-        self.extra_usage = TokenUsage::default();
+        self.ledger = UsageLedger::default();
+        self.estimate = None;
+        self.window = None;
+        self.compact = CompactState::Idle;
         self.status = Status::Idle;
         cx.notify();
     }
@@ -277,11 +350,21 @@ impl Session {
         }
     }
 
-    /// 把用量推给远程端。
+    /// 把用量与当前上下文推给远程端。
     fn publish_remote_usage(&self) {
         if let Some(tap) = &self.remote_tap {
-            tap.usage(self.usage, &self.usage_by_model);
+            tap.usage_with_context(self.usage(), self.usage_by_model(), self.remote_context());
         }
+    }
+
+    /// 远程可见的上下文状态：不包含草稿、摘要正文或原始步骤。
+    pub(crate) fn remote_context(&self) -> Option<remote::proto::dto::ContextDto> {
+        let compact = self.compact.remote();
+        let window = self.context_window();
+        if self.estimate.is_none() && window.is_none() && compact.is_none() {
+            return None;
+        }
+        Some(crate::remote::context_dto(self.session_id.clone(), self.estimate, window, compact))
     }
 
     /// 把一个运行事件投影为远程通知。
@@ -298,10 +381,10 @@ impl Session {
         if before != after {
             tap.status(crate::remote::status_dto(after.status), after.activity);
         }
-        if matches!(event, Event::Step(_))
+        if matches!(event, Event::Step(_) | Event::Budget(_))
             || matches!(event, Event::Activity(agent::Activity::ToolUsage { .. }))
         {
-            tap.usage(self.usage, &self.usage_by_model);
+            self.publish_remote_usage();
         }
     }
 
@@ -322,14 +405,53 @@ impl Session {
         &self.config
     }
 
-    /// 会话累计 **Token** 用量
+    /// 会话累计 **Token** 用量。
     pub fn usage(&self) -> TokenUsage {
-        self.usage
+        self.ledger.total()
     }
 
     /// 按模型拆分的 **Token** 用量。
     pub fn usage_by_model(&self) -> &std::collections::BTreeMap<String, TokenUsage> {
-        &self.usage_by_model
+        self.ledger.by_model()
+    }
+
+    /// 最近一次提供商实报；会话恢复后没有内存实报时为空。
+    pub fn latest_usage(&self) -> Option<TokenUsage> {
+        self.ledger.latest().map(|(_, record)| record.usage)
+    }
+
+    /// 最近一次请求的估算输入 **Token**。
+    pub fn context_estimate(&self) -> Option<u32> {
+        self.estimate
+    }
+
+    /// 当前模型的上下文窗口；优先使用最近一次请求的实际值。
+    pub fn context_window(&self) -> Option<u32> {
+        self.window.or_else(|| {
+            let (provider, model) = self.selection()?;
+            let entry = self
+                .config
+                .provider_named(provider)?
+                .models
+                .iter()
+                .find(|entry| entry.name == model)?;
+            entry.limits.context_window.map(std::num::NonZeroU32::get)
+        })
+    }
+
+    /// 手动压缩状态。
+    pub fn compact_state(&self) -> CompactState {
+        self.compact
+    }
+
+    /// 当前上下文是否已有可展示的摘要。
+    pub fn has_summary(&self) -> bool {
+        self.context.summary.is_some()
+    }
+
+    /// 当前摘要缓存；供桌面端展示覆盖范围与正文。
+    pub fn summary(&self) -> Option<&SummaryCache> {
+        self.context.summary.as_ref()
     }
 
     /// 最近一次运行是否正常完成。
@@ -368,27 +490,15 @@ impl Session {
         &self.features
     }
 
-    /// 功能是否可见（全局「显示」开关）。
-    pub fn feature_visible(&self, kind: crate::config::FeatureKind, name: &str) -> bool {
-        self.config.feature_prefs.is_visible(kind, name)
-    }
-
     /// 解析功能当前是否启用：隐藏 → 禁用；会话记录优先；否则用全局默认值。
     pub fn feature_state(&self, kind: crate::config::FeatureKind, name: &str) -> bool {
-        if !self.feature_visible(kind, name) {
-            return false;
-        }
         if kind == crate::config::FeatureKind::Tool
             && let Some(tool) = crate::config::MediaTool::from_tool_name(name)
             && !self.config.media.ready(&self.config, tool)
         {
             return false;
         }
-        let key = format!("{}:{name}", kind.prefix());
-        self.features
-            .get(&key)
-            .copied()
-            .unwrap_or_else(|| self.config.feature_prefs.default_state(kind, name))
+        feature_selected(&self.config.feature_prefs, &self.features, kind, name)
     }
 
     /// 清除会话级覆盖，让全局默认值重新生效（用于重新显示功能）。
@@ -469,6 +579,9 @@ impl Session {
         let mut config = config;
         config.normalise();
         self.config = config;
+        // 配置可能改变了模型限制；下一次请求前不沿用旧的预算结果。
+        self.estimate = None;
+        self.window = None;
         if !self.status.is_busy()
             && self.blocking_reason().is_none()
             && matches!(self.status, Status::Unconfigured | Status::Unselected)
@@ -519,19 +632,21 @@ impl Session {
         }
         self.provider = Some(provider.to_owned());
         self.model = Some(model.to_owned());
+        self.estimate = None;
+        self.window = None;
         cx.notify();
     }
 
-    /// 请求停止当前运行；中断在步骤边界生效，挂起的审批立即拒绝。
+    /// 请求停止当前运行；不抢占已经开始的工具，也不提前发布终态。
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        let Some(interrupt) = &self.interrupt else {
+        let Some(run) = &self.approval else {
             return;
         };
-        interrupt.cancel();
-        if let Some(approval) = &self.approval {
-            approval.cancel();
-            approval.deny_all();
+        if self.status == Status::Cancelling {
+            return;
         }
+        run.cancel();
+        self.activity = None;
         self.status = Status::Cancelling;
         cx.notify();
         self.publish_remote_status();
@@ -548,11 +663,7 @@ impl Session {
     /// 清空代理记忆，开始新的会话上下文
     #[allow(dead_code)]
     pub fn reset(&mut self, cx: &mut Context<Self>) {
-        self.context = ContextSnapshot::default();
-        self.usage = TokenUsage::default();
-        self.usage_by_model.clear();
-        self.status = Status::Idle;
-        cx.notify();
+        self.clear_context(cx);
     }
 
     /// 提交任务：空闲且具备运行前提时启动一次运行，否则只更新状态。
@@ -567,33 +678,29 @@ impl Session {
             cx.notify();
             return;
         }
-        let Some(model_options) = self.model_options() else {
+        let Some(setup) = self.run_setup() else {
             self.status = Status::Failed;
             cx.notify();
             return;
         };
-        if self.runtime.is_none() {
-            let Ok(runtime) = Runtime::new() else {
-                self.status = Status::Failed;
-                cx.notify();
-                return;
-            };
-            self.runtime = Some(runtime);
-        }
+        let Some(runtime) = self.runtime_handle() else {
+            self.status = Status::Failed;
+            cx.notify();
+            return;
+        };
+        let model_id = setup.model_options.model_id.clone();
+        self.start_run(
+            &runtime,
+            model_id,
+            task,
+            move |run, events| assemble(setup, run, events),
+            cx,
+        );
+    }
 
-        // 审批通道：门与运行任务分持发送端，界面侧从接收端读取。
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let handle = ApprovalHandle::new();
-        let mut gate =
-            PolicyGate::new(self.approval_policy(), handle.clone(), Some(sender.clone()));
-        if let Some(reviewer_options) = self.reviewer_options() {
-            gate = gate.with_reviewer(agent::model::openai::build_model(reviewer_options));
-        }
-        let gate = Arc::new(gate);
-
-        let interrupt = Interrupt::default();
-        let model_builder = self.model_builder.clone();
-        let options = self.builtin_options();
+    /// 汇总一次运行或压缩所需的配置快照。
+    fn run_setup(&self) -> Option<RunSetup> {
+        let model_options = self.model_options()?;
         // 会话级启停：隐藏的功能不加载，其余按「会话记录 → 全局默认值」解析。
         let servers: Vec<McpServerConfig> = self
             .config
@@ -607,105 +714,274 @@ impl Session {
                 server
             })
             .collect();
-        let skills: Vec<Skill> = skill::discover(&self.config.skill_dirs())
-            .into_iter()
-            .filter(|skill| self.feature_state(FeatureKind::Skill, &skill.name))
-            .collect();
-        // 通用提示词：跟随系统提示进入上下文，每次运行重建一次。
-        let instructions = self.config.ui.system_prompt.trim().to_owned();
-        // 工作区是会话级授权：每次运行重建代理时告诉模型当前目录边界。
-        let workspace = self.grants.clone();
+        Some(RunSetup {
+            model_options,
+            reviewer: self.reviewer_options(),
+            model_builder: self.model_builder.clone(),
+            builtin: self.builtin_options(),
+            servers,
+            skill_dirs: self.config.skill_dirs(),
+            prefs: self.config.feature_prefs.clone(),
+            features: self.features.clone(),
+            // 通用提示词：跟随系统提示进入上下文，每次运行重建一次。
+            instructions: self.config.ui.system_prompt.trim().to_owned(),
+            // 工作区是会话级授权：每次运行重建代理时告诉模型当前目录边界。
+            workspace: self.grants.clone(),
+            policy: self.approval_policy(),
+            auto_compact: self.config.auto_compact,
+        })
+    }
+
+    /// 取得运行时会话；首次使用时创建。
+    fn runtime_handle(&mut self) -> Option<Handle> {
+        if let Some(runtime) = &self.runtime {
+            return Some(runtime.handle().clone());
+        }
+        Runtime::new().ok().map(|runtime| self.runtime.insert(runtime).handle().clone())
+    }
+
+    /// 手动压缩已省略的历史前缀；空闲时可调用。
+    ///
+    /// `regenerate` 为真时丢弃已有摘要后重新生成。返回是否已开始压缩。
+    pub fn compact_context(&mut self, regenerate: bool, cx: &mut Context<Self>) -> bool {
+        if self.status.is_busy() {
+            return false;
+        }
+        if let Some(status) = self.blocking_reason() {
+            self.status = status;
+            cx.notify();
+            return false;
+        }
+        let Some(setup) = self.run_setup() else {
+            self.status = Status::Failed;
+            cx.notify();
+            return false;
+        };
+        let Some(runtime) = self.runtime_handle() else {
+            self.status = Status::Failed;
+            cx.notify();
+            return false;
+        };
+
+        self.run_id += 1;
+        let id = self.run_id;
+        let handle = ApprovalHandle::new();
+        self.approval = Some(handle.clone());
+        self.pending.clear();
+        self.status = Status::Preparing;
+        self.compact = CompactState::Running;
+        self.last_run_ok = false;
+        self.activity = Some("压缩上下文…".to_owned());
+        self.ledger.begin_run(id);
+        cx.notify();
+        self.publish_remote_status();
+        self.publish_remote_usage();
+
         let context = self.context.clone();
-        self.interrupt = Some(interrupt.clone());
-        self.approval = Some(handle);
+        let worker = handle.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let run = runtime.spawn(async move {
+            let prepare = assemble(setup, worker.clone(), sender.clone());
+            let mut agent = match during_preparation(&worker, prepare).await {
+                None => return (context, Err("压缩已取消".to_owned())),
+                Some(Err(error)) => return (context, Err(error)),
+                Some(Ok(agent)) => agent,
+            };
+            agent.restore_context(context);
+            let result = agent.compact(&worker.token(), regenerate).await;
+            agent.close_events();
+            let snapshot = agent.snapshot();
+            (
+                snapshot,
+                result
+                    .map(|changed| {
+                        if changed {
+                            CompactState::Done
+                        } else {
+                            CompactState::Unchanged
+                        }
+                    })
+                    .map_err(|error| error.to_string()),
+            )
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = receiver.recv().await {
+                if this
+                    .update(cx, |session, cx| session.receive_compaction(id, &event, cx))
+                    .is_err()
+                {
+                    handle.cancel();
+                    return;
+                }
+            }
+            let (snapshot, result) = match run.await {
+                Ok((snapshot, result)) => (snapshot, result),
+                Err(error) => (ContextSnapshot::default(), Err(format!("压缩任务中断：{error}"))),
+            };
+            this.update(cx, |session, cx| session.finish_compaction(id, snapshot, result, cx)).ok();
+        })
+        .detach();
+        true
+    }
+
+    /// 压缩任务只接收实耗与预算事件；不写入对话区。
+    fn receive_compaction(&mut self, id: u64, event: &Event, cx: &mut Context<Self>) {
+        if !self.owns_run(id) {
+            return;
+        }
+        match event {
+            Event::Usage(record) => {
+                if self.ledger.apply(id, record) {
+                    self.publish_remote_usage();
+                    cx.notify();
+                }
+            }
+            Event::Budget(budget) => {
+                self.estimate = Some(budget.input_tokens);
+                self.window = budget.context_window;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// 提交压缩结果；失败时保留原有上下文与摘要。
+    fn finish_compaction(
+        &mut self,
+        id: u64,
+        snapshot: ContextSnapshot,
+        result: Result<CompactState, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.owns_run(id) {
+            return;
+        }
+        self.approval = None;
+        if result.is_ok() {
+            self.context = snapshot;
+        }
+        self.compact = result.as_ref().map_or(CompactState::Failed, |state| *state);
+        self.ledger.finish_run(id);
+        self.close_pending(cx);
+        self.status = if result.is_ok() {
+            Status::Idle
+        } else {
+            Status::Failed
+        };
+        self.activity = None;
+        self.publish_remote_usage();
+        self.publish_remote_status();
+        cx.notify();
+    }
+
+    /// 准备、事件订阅和收尾共享本轮身份。只有准备工作可以整体丢弃。
+    fn start_run<P, F>(
+        &mut self,
+        runtime: &Handle,
+        _model: String,
+        task: String,
+        prepare: P,
+        cx: &mut Context<Self>,
+    ) where
+        P: FnOnce(ApprovalHandle, UnboundedSender<Event>) -> F + Send + 'static,
+        F: Future<Output = Result<Agent<Box<dyn Model>>, String>> + Send + 'static,
+    {
+        self.run_id += 1;
+        let id = self.run_id;
+        self.ledger.begin_run(id);
+        let handle = ApprovalHandle::new();
+        self.approval = Some(handle.clone());
         self.pending.clear();
         self.status = Status::Preparing;
         self.last_run_ok = false;
-        self.run_model = Some(model_options.model_id.clone());
+        self.compact = CompactState::Idle;
         self.activity = Some("连接中…".to_owned());
-        // 工具用量跨运行累计，这里不能清零；否则每次运行结束都会少算之前的工具消耗。
         cx.notify();
         self.publish_remote_status();
 
-        let Some(runtime) = &self.runtime else {
-            self.status = Status::Failed;
-            cx.notify();
-            return;
-        };
-        let run = runtime.handle().spawn(async move {
-            let model: Box<dyn Model> = match model_builder {
-                Some(builder) => builder(),
-                None => agent::model::openai::build_model(model_options),
+        let context = self.context.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let worker = handle.clone();
+        let run = runtime.spawn(async move {
+            let prepare = async { prepare(worker.clone(), sender.clone()).await };
+            let mut agent = match during_preparation(&worker, prepare).await {
+                None => return (context, Ok(RunState::Cancelled)),
+                Some(Err(error)) => return (context, Err(error)),
+                Some(Ok(agent)) => agent,
             };
-            let tools = prepare_tools(&options, &servers, &skills).await;
-            let mut agent = match Agent::new(model, tools) {
-                Ok(agent) => {
-                    let agent = agent
-                        .with_skills(skills)
-                        .with_workspace(workspace)
-                        .with_approval_gate(gate);
-                    if instructions.is_empty() {
-                        agent
-                    } else {
-                        agent.with_instructions(instructions)
-                    }
-                }
-                Err(error) => return (context, Err(error)),
-            };
-            agent.restore_context(context.clone());
-            if interrupt.is_cancelled() {
-                agent.close_events();
-                return (
-                    context,
-                    Ok(RunResult {
-                        output: Value::Null,
-                        state: RunState::Cancelled,
-                        usage: TokenUsage::default(),
-                        timing: Timing::start(),
-                    }),
-                );
-            }
+            agent.restore_context(context);
             let result = agent
-                .run(task, move |event| {
+                .run_with_cancel(task, &worker.token(), move |event| {
                     let _ = sender.send(event);
                 })
                 .await;
-            // 审核门也持有发送端：运行结束即释放，消费侧才能看到事件流终止。
             agent.close_events();
-            (agent.snapshot(), result)
+            (agent.snapshot(), result.map(|run| run.state).map_err(|error| error.to_string()))
         });
 
-        let conversation = self.conversation.clone();
         cx.spawn(async move |this, cx| {
             while let Some(event) = receiver.recv().await {
-                apply(&conversation, &event, cx);
-                this.update(cx, |session, cx| {
-                    let before = session.remote_status();
-                    session.handle_effect(&event, cx);
-                    session.publish_remote(&event, before);
-                })
-                .ok();
-            }
-            match run.await {
-                Ok((snapshot, result)) => {
-                    this.update(cx, |session, cx| session.finish(snapshot, result, cx)).ok();
-                }
-                Err(_) => {
-                    // 运行任务未能归还结果，此会话不再可运行（进程启用 panic=abort，实际难以触发）
-                    this.update(cx, Session::fail).ok();
+                if this.update(cx, |session, cx| session.receive(id, &event, cx)).is_err() {
+                    handle.cancel();
+                    return;
                 }
             }
+            let (snapshot, result) = match run.await {
+                Ok((snapshot, result)) => (Some(snapshot), result),
+                Err(error) => (None, Err(format!("运行任务中断：{error}"))),
+            };
+            this.update(cx, |session, cx| session.finish(id, snapshot, result, cx)).ok();
         })
         .detach();
     }
 
+    /// 最近启动的轮次；订阅者可用它和会话 ID 判断终态是否仍属于当前对话。
+    pub(crate) fn run_id(&self) -> u64 {
+        self.run_id
+    }
+
+    fn owns_run(&self, id: u64) -> bool {
+        self.approval.is_some() && self.run_id() == id
+    }
+
+    fn receive(&mut self, id: u64, event: &Event, cx: &mut Context<Self>) {
+        if !self.owns_run(id) {
+            return;
+        }
+        // 实报不进入对话与远程消息流，只更新累计用量与上下文。
+        if let Event::Usage(record) = event {
+            if self.ledger.apply(id, record) {
+                self.publish_remote_usage();
+                cx.notify();
+            }
+            return;
+        }
+        // 停止前已展示的审批仍接收真实结论；队列中尚未展示的请求不再产生按钮。
+        if self.status == Status::Cancelling {
+            match event {
+                Event::Activity(agent::Activity::ApprovalRequested(_)) => return,
+                Event::Activity(agent::Activity::ApprovalResolved {
+                    id,
+                    ..
+                }) if !self.pending.contains_key(id) => return,
+                _ => {}
+            }
+        }
+        let before = self.remote_status();
+        apply(&self.conversation, event, cx);
+        self.handle_effect(event, cx);
+        if self.status == Status::Cancelling {
+            self.activity = None;
+        }
+        self.publish_remote(event, before);
+    }
+
     /// 根据事件更新会话状态与挂起表。
     fn handle_effect(&mut self, event: &Event, cx: &mut Context<Self>) {
-        // 步骤完成时即时更新用量；运行结束时再用上下文总量校准。
-        if let Event::Step(step) = event
-            && let Some(usage) = step.usage()
-        {
-            self.usage = self.usage + usage;
+        if let Event::Budget(budget) = event {
+            self.estimate = Some(budget.input_tokens);
+            self.window = budget.context_window;
         }
         if self.status == Status::Preparing {
             self.status = Status::Running;
@@ -750,6 +1026,7 @@ impl Session {
                 } => {
                     let request = self.pending.remove(id);
                     if *decision == ApprovalDecision::AllowAlways
+                        && self.status != Status::Cancelling
                         && let Some(request) = request.filter(|request| request.manual)
                         && let Some(rule) = allow_rule_for(&request)
                         && !self.always_allow.contains(&rule)
@@ -778,13 +1055,9 @@ impl Session {
                 }
                 agent::Activity::Images(_) => {}
                 agent::Activity::ToolUsage {
-                    model,
-                    usage,
+                    ..
                 } => {
-                    self.usage = self.usage + *usage;
-                    let entry = self.usage_by_model.entry(model.clone()).or_default();
-                    *entry = *entry + *usage;
-                    self.extra_usage = self.extra_usage + *usage;
+                    // 用量由 `Event::Usage` 记账；这条活动只用于界面提示。
                 }
             }
         }
@@ -1019,71 +1292,185 @@ impl Session {
         Some(options_of(provider, model))
     }
 
-    /// 运行结束：保存上下文、更新状态，失败时把原因写入对话区
+    /// 先消费完本轮事件，再一次性提交快照、用量和终态。已提交的答案不受迟到停止影响。
     fn finish(
         &mut self,
-        snapshot: ContextSnapshot,
-        result: Result<RunResult, AgentError>,
+        id: u64,
+        snapshot: Option<ContextSnapshot>,
+        result: Result<RunState, String>,
         cx: &mut Context<Self>,
     ) {
-        // 上一次上下文里的模型用量；本次新增部分才是本轮运行的用量。
-        let previous_context_usage = steps_usage(&self.context.steps);
-        self.context = snapshot;
-        let context_usage = steps_usage(&self.context.steps);
-        // 总量 = 上下文里累积的模型用量 + 累积的工具用量（生成类模型）。
-        self.usage = context_usage + self.extra_usage;
-        self.interrupt = None;
+        if !self.owns_run(id) {
+            return;
+        }
         self.approval = None;
-        self.pending.clear();
-        self.status = Status::Idle;
-        self.activity = None;
-        self.last_run_ok = false;
-        self.conversation.update(cx, Conversation::end_reasoning);
-        let delta = context_usage.saturating_sub(previous_context_usage);
-        if delta.total() > 0 {
-            let model = self
-                .run_model
-                .take()
-                .or_else(|| self.selection().map(|(_, model)| model.to_owned()))
-                .unwrap_or_else(|| "未知模型".to_owned());
-            let entry = self.usage_by_model.entry(model).or_default();
-            *entry = *entry + delta;
+        if let Some(snapshot) = snapshot {
+            self.context = snapshot;
         }
-        match result {
-            Ok(result) => {
-                if result.state == RunState::Cancelled {
-                    self.conversation.update(cx, |conversation, cx| {
-                        conversation.push(ChatRole::Assistant, "（已取消）", cx);
-                    });
-                } else {
-                    self.last_run_ok = true;
-                }
-            }
-            Err(error) => {
-                self.status = Status::Failed;
-                self.conversation.update(cx, |conversation, cx| {
-                    conversation.push(ChatRole::Assistant, format!("运行失败：{error}"), cx);
-                });
-            }
+        // 自动压缩可能在运行中生成摘要；终态据此展示已压缩状态。
+        if self.context.summary.is_some() {
+            self.compact = CompactState::Done;
         }
-        cx.notify();
-        self.publish_remote_status();
+        // 实耗已在事件泵排空时入账；终态不再从步骤或上下文反算。
+        self.ledger.finish_run(id);
+        self.close_pending(cx);
+        let note = match &result {
+            Ok(RunState::Cancelled) => Some("（已取消）".to_owned()),
+            Ok(_) => None,
+            Err(error) => Some(format!("运行失败：{error}")),
+        };
+        self.conversation.update(cx, |conversation, cx| {
+            conversation.end_stream();
+            conversation.end_reasoning(cx);
+            if let Some(text) = &note {
+                conversation.push(ChatRole::Assistant, text.clone(), cx);
+            }
+        });
+        if let Some(text) = note
+            && let Some(tap) = &self.remote_tap
+        {
+            tap.publish(remote::Notification::MessageCompleted(
+                remote::proto::notify::MessageCompleted {
+                    text: Some(text),
+                },
+            ));
+        }
         self.publish_remote_usage();
+        self.publish_finished(result, cx);
     }
 
-    /// 运行任务异常结束
-    fn fail(&mut self, cx: &mut Context<Self>) {
-        self.interrupt = None;
-        self.approval = None;
-        self.pending.clear();
-        self.status = Status::Failed;
-        cx.notify();
-        self.publish_remote_status();
+    /// 仅处理已展示而没有收到结论的审批（例如运行任务异常退出）。
+    fn close_pending(&mut self, cx: &mut Context<Self>) {
+        for id in std::mem::take(&mut self.pending).into_keys() {
+            let event = Event::Activity(agent::Activity::ApprovalResolved {
+                id,
+                decision: ApprovalDecision::Deny,
+                reason: "运行已结束".to_owned(),
+            });
+            apply(&self.conversation, &event, cx);
+            if let Some(tap) = &self.remote_tap {
+                crate::remote::project_event(tap, &event, None);
+            }
+        }
     }
+
+    /// 显式清空或替换上下文时交还本轮的界面所有权；旧任务仍可收集已启动工具的结果，
+    /// 但不能把旧快照或取消提示写进替换后的对话。
+    fn retire_run(&mut self, cx: &mut Context<Self>) {
+        self.last_run_ok = false;
+        self.activity = None;
+        if let Some(run) = self.approval.take() {
+            run.cancel();
+            self.close_pending(cx);
+            self.publish_finished(Ok(RunState::Cancelled), cx);
+        }
+    }
+
+    fn publish_finished(&mut self, result: Result<RunState, String>, cx: &mut Context<Self>) {
+        self.status = if result.is_ok() {
+            Status::Idle
+        } else {
+            Status::Failed
+        };
+        self.activity = None;
+        self.last_run_ok = matches!(result, Ok(RunState::Success | RunState::MaxSteps));
+        self.publish_remote_status();
+        cx.emit(RunFinished {
+            session_id: self.session_id.clone(),
+            run_id: self.run_id,
+            result,
+        });
+        cx.notify();
+    }
+}
+
+/// 只对可以安全丢弃的准备工作使用；连接或枚举 MCP 一直没有响应也能结束等待。
+async fn during_preparation<F: Future>(run: &ApprovalHandle, prepare: F) -> Option<F::Output> {
+    let token = run.token();
+    tokio::select! {
+        biased;
+        () = token.cancelled() => None,
+        result = prepare => (!token.is_cancelled()).then_some(result),
+    }
+}
+
+fn feature_selected(
+    prefs: &crate::config::FeaturePrefs,
+    overrides: &std::collections::BTreeMap<String, bool>,
+    kind: FeatureKind,
+    name: &str,
+) -> bool {
+    prefs.is_visible(kind, name)
+        && overrides
+            .get(&format!("{}:{name}", kind.prefix()))
+            .copied()
+            .unwrap_or_else(|| prefs.default_state(kind, name))
+}
+
+/// 装配运行所需的代理；主模型、审核模型与摘要共用同一实耗计量器。
+async fn assemble(
+    setup: RunSetup,
+    handle: ApprovalHandle,
+    events: UnboundedSender<Event>,
+) -> Result<Agent<Box<dyn Model>>, String> {
+    let RunSetup {
+        model_options,
+        reviewer,
+        model_builder,
+        builtin,
+        servers,
+        skill_dirs,
+        prefs,
+        features,
+        instructions,
+        workspace,
+        policy,
+        auto_compact,
+    } = setup;
+    let skills = tokio::task::spawn_blocking(move || {
+        skill::discover(&skill_dirs)
+            .into_iter()
+            .filter(|s| feature_selected(&prefs, &features, FeatureKind::Skill, &s.name))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|error| format!("读取技能目录失败：{error}"))?;
+
+    let meter = RunMeter::new({
+        let events = events.clone();
+        move |record| {
+            let _ = events.send(Event::Usage(record));
+        }
+    });
+    let reported = model_options.model_id.clone();
+    let model = match model_builder {
+        Some(builder) => builder(),
+        None => agent::model::openai::build_model(model_options),
+    };
+    let model = meter.wrap_as(model, reported);
+    let mut gate = PolicyGate::new(policy, handle.clone(), Some(events));
+    if let Some(options) = reviewer {
+        let reviewer_id = options.model_id.clone();
+        gate = gate
+            .with_reviewer(meter.wrap_as(agent::model::openai::build_model(options), reviewer_id));
+    }
+    let tools = prepare_tools(&handle, &builtin, &servers, &skills).await;
+    let mut agent = Agent::new(model, tools)
+        .map_err(|error| error.to_string())?
+        .with_skills(skills)
+        .with_workspace(workspace)
+        .with_approval_gate(Arc::new(gate))
+        .with_auto_compact(auto_compact)
+        .with_meter(meter);
+    if !instructions.is_empty() {
+        agent = agent.with_instructions(instructions);
+    }
+    Ok(agent)
 }
 
 /// 装配本次运行的工具：内置工具 + 已连接的 MCP 工具。
 async fn prepare_tools(
+    run: &ApprovalHandle,
     options: &BuiltinOptions,
     servers: &[McpServerConfig],
     skills: &[Skill],
@@ -1092,13 +1479,18 @@ async fn prepare_tools(
     if !skills.is_empty() {
         let _ = tools.insert(LoadSkillTool::new(skills.to_vec()));
     }
-    let connected = agent::mcp::connect(servers).await;
-    for tool in connected.tools {
-        let _ = tools.insert(tool);
-    }
-    for status in connected.statuses {
-        if !status.connected {
-            tracing::warn!("MCP 服务器 {} 不可用：{:?}", status.name, status.error);
+    for server in servers {
+        if run.is_cancelled() {
+            break;
+        }
+        let connected = agent::mcp::connect(std::slice::from_ref(server)).await;
+        for tool in connected.tools {
+            let _ = tools.insert(tool);
+        }
+        for status in connected.statuses {
+            if !status.connected {
+                tracing::warn!("MCP 服务器 {} 不可用：{:?}", status.name, status.error);
+            }
         }
     }
     tools
@@ -1180,11 +1572,6 @@ fn dashscope_video_defaults(provider: &Provider, model: &str) -> MediaDefaults {
     }
 }
 
-/// 上下文里各步骤消耗的模型用量之和。
-fn steps_usage(steps: &[Step]) -> TokenUsage {
-    steps.iter().filter_map(Step::usage).fold(TokenUsage::default(), |total, usage| total + usage)
-}
-
 /// 由服务商与模型标识构造模型选项。
 fn options_of(provider: &Provider, model: &str) -> HttpModelOptions {
     let entry = provider.models.iter().find(|entry| entry.name == model);
@@ -1201,7 +1588,7 @@ fn options_of(provider: &Provider, model: &str) -> HttpModelOptions {
     }
     // 按模型声明的输入模态裁剪消息，纯文本模型不会被塞进图片或音频块。
     if let Some(entry) = entry {
-        options = options.input_modalities(entry.input.clone());
+        options = options.input_modalities(entry.input.clone()).limits(entry.limits);
     }
     options
 }
@@ -1225,6 +1612,8 @@ fn apply<C: AppContext>(conversation: &Entity<Conversation>, event: &Event, cx: 
         Event::Activity(activity) => {
             apply_activity(conversation, activity, cx);
         }
+        // 用量与预算不产生对话内容；分别由会话账本与状态栏消费。
+        Event::Usage(_) | Event::Budget(_) => {}
     }
 }
 
@@ -1364,6 +1753,327 @@ fn render_value(value: &Value) -> String {
 }
 
 #[cfg(test)]
+mod cancellation_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use agent::approval::{ApprovalDecision, ApprovalMode, ApprovalPolicy, PolicyGate};
+    use agent::error::ModelError;
+    use agent::message::{Message, StreamDelta, ToolCall};
+    use agent::metrics::TokenUsage;
+    use agent::model::{GenerateRequest, Model};
+    use agent::runtime::persist::ContextSnapshot;
+    use agent::tool::{InputType, Tool, ToolEffect, ToolFuture, ToolSet, ToolSpec};
+    use agent::{Agent, Event, RunState};
+    use gpui_kit::{AppContext as _, Context, TestAppContext};
+    use remote::Notification;
+    use remote::proto::dto::SessionStatusDto;
+    use tokio::runtime::Runtime;
+    use tokio::sync::Notify;
+    use tokio::sync::mpsc::{self, UnboundedSender};
+
+    use serde_json::Value;
+
+    use super::{RunFinished, Session, Status};
+    use crate::config::Config;
+    use crate::remote::RemoteBridge;
+    use crate::ui::conversation::Conversation;
+
+    enum ScriptedModel {
+        Reply(Message, Arc<AtomicUsize>),
+        Wait(UnboundedSender<()>),
+    }
+
+    #[async_trait::async_trait]
+    impl Model for ScriptedModel {
+        fn model_id(&self) -> &str {
+            "scripted"
+        }
+
+        async fn generate(
+            &self,
+            _: GenerateRequest,
+            on_delta: &mut (dyn FnMut(StreamDelta) + Send),
+        ) -> Result<Message, ModelError> {
+            match self {
+                Self::Wait(entered) => {
+                    entered.send(()).expect("等待审核模型");
+                    std::future::pending().await
+                }
+                Self::Reply(reply, count) => {
+                    assert_eq!(count.fetch_add(1, Ordering::SeqCst), 0, "多余的模型请求");
+                    if let [agent::message::ContentBlock::Text(text)] = reply.content.as_slice() {
+                        on_delta(StreamDelta {
+                            content: Some(text.clone()),
+                            ..Default::default()
+                        });
+                    }
+                    Ok(reply.clone())
+                }
+            }
+        }
+    }
+
+    struct CountTool {
+        spec: ToolSpec,
+        count: Arc<AtomicUsize>,
+        pause: Option<(UnboundedSender<()>, Arc<Notify>)>,
+    }
+
+    impl Tool for CountTool {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn invoke<'a>(&'a self, _: &'a serde_json::Map<String, Value>) -> ToolFuture<'a> {
+            Box::pin(async move {
+                self.count.fetch_add(1, Ordering::SeqCst);
+                if let Some((entered, release)) = &self.pause {
+                    entered.send(()).expect("等待工具");
+                    release.notified().await;
+                }
+                Ok("completed".into())
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Phase {
+        Preparation,
+        Manual,
+        Reviewer,
+        LastTool,
+        Answer,
+    }
+
+    #[gpui_kit::test]
+    fn stops_close_the_current_run_once_on_both_projections(cx: &mut TestAppContext) {
+        // 场景主体放在普通 async fn 里，同步入口负责驱动：
+        // 异步测试宏的展开在大型模块里会逼近编译递归上限。
+        let executor = cx.foreground_executor.clone();
+        executor.block_test(run_stop_projections(cx));
+    }
+
+    async fn run_stop_projections(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let runtime = Runtime::new().expect("运行时");
+        let (bridge, _commands) = RemoteBridge::new();
+        let mut notifications = bridge.subscribe();
+        let session = cx.update(|cx| {
+            let conversation = cx.new(Conversation::new);
+            cx.new(|cx| {
+                let mut session = Session::new(Config::default(), conversation);
+                session.session_id = "test".to_owned();
+                session.set_config_persistence(false, cx);
+                session.set_remote_tap(Some(bridge.tap()), cx);
+                session
+            })
+        });
+        let (tx, mut finished) = mpsc::unbounded_channel();
+        let _listener = cx.update(|cx| {
+            cx.new(|cx: &mut Context<()>| {
+                cx.subscribe(&session, move |_, _, event: &RunFinished, _| {
+                    tx.send(event.clone()).expect("等待终态");
+                })
+                .detach();
+            })
+        });
+
+        use Phase::*;
+        for phase in [Preparation, Manual, Reviewer, LastTool, Answer] {
+            let (entered, mut waiting) = mpsc::unbounded_channel();
+            let release = Arc::new(Notify::new());
+            let generated = Arc::new(AtomicUsize::new(0));
+            let invoked = Arc::new(AtomicUsize::new(0));
+            let prepare = {
+                let pause = (phase == LastTool).then(|| (entered.clone(), release.clone()));
+                let generated = generated.clone();
+                let count = invoked.clone();
+                move |run, events| async move {
+                    if phase == Preparation {
+                        // 代替永不返回的 MCP 发现；只有停止能让准备阶段结束。
+                        entered.send(()).expect("等待准备");
+                        return std::future::pending().await;
+                    }
+                    let mode = match phase {
+                        Manual => ApprovalMode::Manual,
+                        Reviewer => ApprovalMode::Model,
+                        _ => ApprovalMode::Off,
+                    };
+                    let mut gate = PolicyGate::new(
+                        ApprovalPolicy {
+                            mode,
+                            ..Default::default()
+                        },
+                        run,
+                        Some(events),
+                    );
+                    if phase == Reviewer {
+                        gate = gate.with_reviewer(Box::new(ScriptedModel::Wait(entered)));
+                    }
+                    let mut reply = Message::assistant("Done.");
+                    if phase != Answer {
+                        reply.content.clear();
+                        reply.tool_calls.push(ToolCall {
+                            id: "count-1".into(),
+                            name: "count".into(),
+                            arguments: serde_json::json!({}),
+                        });
+                    }
+                    let model: Box<dyn Model> = Box::new(ScriptedModel::Reply(reply, generated));
+                    let mut tools = ToolSet::new();
+                    tools
+                        .insert(CountTool {
+                            spec: ToolSpec::new("count", "Counts calls.", InputType::String)
+                                .effect(ToolEffect::Unknown),
+                            count,
+                            pause,
+                        })
+                        .expect("计数工具");
+                    Ok(Agent::new(model, tools)
+                        .expect("代理")
+                        .with_max_steps(1)
+                        .with_approval_gate(Arc::new(gate)))
+                }
+            };
+            let id = cx.update(|cx| {
+                session.update(cx, |session, cx| {
+                    session.start_run(
+                        runtime.handle(),
+                        "scripted".into(),
+                        "Wait.".into(),
+                        prepare,
+                        cx,
+                    );
+                    session.run_id()
+                })
+            });
+            if matches!(phase, Preparation | Reviewer | LastTool) {
+                waiting.recv().await.expect("已进入等待点");
+            }
+            let approval = if matches!(phase, Manual | Reviewer) {
+                loop {
+                    if let Notification::ApprovalRequested(request) =
+                        notifications.recv().await.expect("通知").notification
+                    {
+                        assert_eq!(request.manual, phase == Manual);
+                        break Some(request.id);
+                    }
+                }
+            } else {
+                None
+            };
+
+            if phase != Answer {
+                cx.update(|cx| {
+                    session.update(cx, |session, cx| {
+                        if let Some(req) = &approval {
+                            // 旧轮即使携带当前审批的 ID，也不能清表、写对话或计费。
+                            let watermark = bridge.watermark();
+                            let rows = session.conversation.read(cx).row_count();
+                            session.receive(id - 1, &Event::Delta("late".into()), cx);
+                            session.receive(
+                                id - 1,
+                                &Event::Activity(agent::Activity::ApprovalResolved {
+                                    id: req.clone(),
+                                    decision: ApprovalDecision::AllowAlways,
+                                    reason: "late".into(),
+                                }),
+                                cx,
+                            );
+                            session.receive(
+                                id - 1,
+                                &Event::Activity(agent::Activity::ToolUsage {
+                                    model: "late".into(),
+                                    usage: TokenUsage::new(99, 0),
+                                }),
+                                cx,
+                            );
+                            session.finish(
+                                id - 1,
+                                Some(ContextSnapshot::default()),
+                                Ok(RunState::Success),
+                                cx,
+                            );
+                            assert_eq!(bridge.watermark(), watermark);
+                            assert_eq!(session.conversation.read(cx).row_count(), rows);
+                            assert!(session.pending.contains_key(req));
+                            assert!(!session.usage_by_model().contains_key("late"));
+                        }
+                        session.cancel(cx);
+                        session.cancel(cx);
+                        assert_eq!(session.status(), Status::Cancelling);
+                        if let Some(req) = &approval {
+                            assert!(!session.resolve_approval(req, ApprovalDecision::AllowOnce));
+                        }
+                    })
+                });
+                release.notify_one();
+            }
+
+            let state = if phase == Answer {
+                RunState::Success
+            } else {
+                RunState::Cancelled
+            };
+            let end = finished.recv().await.expect("界面订阅收到终态");
+            assert_eq!((end.session_id.as_str(), end.run_id, end.result), ("test", id, Ok(state)));
+            cx.update(|cx| {
+                session.update(cx, |session, cx| {
+                    session.finish(id, None, Err("迟到的失败".into()), cx);
+                    assert_eq!(session.status(), Status::Idle);
+                    assert_eq!(session.last_run_ok(), phase == Answer);
+                    assert!(session.approval.is_none() && session.pending.is_empty());
+                    let conversation = session.conversation.read(cx);
+                    assert!(conversation.pending_approval(cx).is_none());
+                    assert!(conversation.remote_snapshot(cx).1.is_none());
+                    assert_eq!(
+                        conversation.last_message_source(),
+                        Some(if phase == Answer {
+                            "Done."
+                        } else {
+                            "（已取消）"
+                        })
+                    );
+                })
+            });
+            assert!(finished.try_recv().is_err());
+            let (mut idle, mut stopping, mut denials, mut notes) = (0, 0, 0, 0);
+            while let Ok(published) = notifications.try_recv() {
+                match published.notification {
+                    Notification::StatusChanged(change)
+                        if change.status == SessionStatusDto::Idle =>
+                    {
+                        idle += 1
+                    }
+                    Notification::StatusChanged(change)
+                        if change.status == SessionStatusDto::Cancelling =>
+                    {
+                        stopping += 1
+                    }
+                    Notification::ApprovalResolved(done) if Some(&done.id) == approval.as_ref() => {
+                        assert_eq!(done.decision, remote::proto::dto::ApprovalDecisionDto::Deny);
+                        denials += 1;
+                    }
+                    Notification::MessageCompleted(done)
+                        if done.text.as_deref() == Some("（已取消）") =>
+                    {
+                        notes += 1
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(idle, 1);
+            assert_eq!(stopping, usize::from(phase != Answer));
+            assert_eq!(notes, stopping);
+            assert_eq!(denials, usize::from(approval.is_some()));
+            assert_eq!(generated.load(Ordering::SeqCst), usize::from(phase != Preparation));
+            assert_eq!(invoked.load(Ordering::SeqCst), usize::from(phase == LastTool));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         LINE_BREAK, Session, Status, config_blocking_reason, dashscope_image_defaults,
@@ -1487,10 +2197,10 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn reloading_a_session_keeps_tool_usage(cx: &mut gpui_kit::TestAppContext) {
+    fn reloading_a_session_keeps_recorded_usage(cx: &mut gpui_kit::TestAppContext) {
         let conversation = cx.update(|cx| cx.new(crate::ui::conversation::Conversation::new));
         let mut file = crate::session_store::SessionFile::new(None, None);
-        // 上下文里模型用了 10 个 Token，总量是 30，其余 20 来自生成类工具。
+        // 累计用量按存储值恢复，不再从上下文步骤重算，也不推测缺失的分模型明细。
         file.context.steps.push(Step::Action(ActionStep {
             number: 1,
             timing: Timing::start(),
@@ -1518,7 +2228,7 @@ mod tests {
         cx.update(|cx| {
             let session = session.read(cx);
             assert_eq!(session.usage().total(), 30);
-            assert_eq!(session.extra_usage.total(), 20);
+            assert!(session.usage_by_model().is_empty());
         });
     }
 
@@ -1537,6 +2247,7 @@ mod tests {
                 enabled: true,
                 input: vec![agent::model::Modality::Text],
                 output: vec![agent::model::Modality::Image],
+                limits: Default::default(),
             }];
             config.add_provider(provider).expect("provider");
             config.media.image.provider = "bailian".into();
@@ -1590,6 +2301,7 @@ mod tests {
             enabled: true,
             input: vec![agent::model::Modality::Text],
             output: vec![agent::model::Modality::Text],
+            limits: Default::default(),
         }];
 
         let options = options_of(&provider, "m1");

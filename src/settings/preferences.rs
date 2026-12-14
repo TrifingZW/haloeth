@@ -217,9 +217,15 @@ impl PreferencesWindow {
         let Some(config) = self.current_config(cx) else {
             return;
         };
+        if config.load_error().is_some() {
+            // 只读启动的内存默认值不是原配置的备份。
+            self.error = Some("未导出：配置未能载入，请直接备份原文件".into());
+            cx.notify();
+            return;
+        }
         cx.spawn_in(window, async move |this, cx| {
             let picked = rfd::AsyncFileDialog::new()
-                .set_title("导出偏好")
+                .set_title("导出偏好（明文，可能包含密钥）")
                 .set_file_name("haloeth-config.json")
                 .save_file()
                 .await;
@@ -250,16 +256,16 @@ impl PreferencesWindow {
             let Some(path) = picked else {
                 return;
             };
-            let imported =
-                std::fs::read_to_string(path.path()).map_err(|error| error.to_string()).and_then(
-                    |text| serde_json::from_str::<Config>(&text).map_err(|error| error.to_string()),
-                );
+            let imported = std::fs::read_to_string(path.path()).map_err(|error| error.to_string());
             let _ = cx.update(|window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    let result = imported.and_then(|config| {
+                    let result = imported.and_then(|json| {
                         let session = this.session.upgrade().ok_or("会话已关闭")?;
                         session
-                            .update(cx, |session, cx| session.save_and_apply_config(config, cx))
+                            .update(cx, |session, cx| {
+                                let candidate = session.config().import_candidate(&json)?;
+                                session.save_and_apply_config(candidate, cx)
+                            })
                             .map_err(|error| error.to_string())
                     });
                     this.error = result.err().map(|error| format!("导入失败：{error}").into());
@@ -366,6 +372,12 @@ impl Render for PreferencesWindow {
         let muted = cx.theme().muted_foreground;
         let section = self.section;
         let body = self.render_body(cx);
+        let load_warning =
+            self.session.upgrade().and_then(|session| {
+                session.read(cx).config().load_error().map(|error| format!(
+                "{error}。配置写入已暂停。请修复文件或读取权限；也可备份并移走原件，然后重启。"
+            ))
+            });
         let has_error = self.error.is_some();
 
         v_flex()
@@ -438,6 +450,19 @@ impl Render for PreferencesWindow {
                                         })),
                                 ),
                         )
+                        .when_some(load_warning, |this, warning| {
+                            this.child(
+                                div()
+                                    .id("pref-config-load-error")
+                                    .role(Role::Status)
+                                    .test_support()
+                                    .px_3()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child(warning),
+                            )
+                        })
                         .when(has_error, |this| {
                             this.child(
                                 div()

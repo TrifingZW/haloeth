@@ -89,6 +89,13 @@ pub struct ModelsForm {
     extra_body: Entity<EditorState>,
     /// 模型名称过滤
     model_filter: Entity<InputState>,
+    /// 正在编辑限制的模型（提供商、模型）。
+    limits_edit: Option<(String, String)>,
+    /// 上下文窗口与最大输出输入框。
+    limits_window: Entity<InputState>,
+    limits_output: Entity<InputState>,
+    /// 限制输入的就地错误；为空表示合法或没有编辑。
+    limits_error: Option<SharedString>,
     /// 是否显示全部模型（避免一次渲染上百行）
     show_all_models: bool,
     /// 拉取状态
@@ -121,6 +128,8 @@ impl ModelsForm {
             EditorState::new(window, cx).placeholder("额外请求体 JSON，例如 {\"top_p\": 0.9}")
         });
         let model_filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索模型…"));
+        let limits_window = cx.new(|cx| InputState::new(window, cx).placeholder("留空表示未知"));
+        let limits_output = cx.new(|cx| InputState::new(window, cx).placeholder("留空表示未知"));
 
         let expanded = config
             .selection()
@@ -137,6 +146,10 @@ impl ModelsForm {
             headers,
             extra_body,
             model_filter,
+            limits_edit: None,
+            limits_window,
+            limits_output,
+            limits_error: None,
             show_all_models: false,
             status: ModelsStatus::Idle,
             error: None,
@@ -161,6 +174,22 @@ impl ModelsForm {
                     if this.auto_save && matches!(event, InputEvent::Change) {
                         this.save_if_due(cx);
                     }
+                });
+            form._subscriptions.push(subscription);
+        }
+        // 限制输入需要即时反馈：合法时随即时保存写盘，非法时就地提示且不改草稿。
+        for input in [&form.limits_window, &form.limits_output] {
+            let subscription =
+                cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    if this.auto_save {
+                        this.save_if_due(cx);
+                    } else {
+                        this.validate_limits(cx);
+                    }
+                    cx.notify();
                 });
             form._subscriptions.push(subscription);
         }
@@ -228,6 +257,44 @@ impl ModelsForm {
         }
         self.expanded = (!self.is_expanded(provider)).then(|| provider.to_owned());
         self.reload_fields(window, cx);
+    }
+
+    /// 展开或收起模型限制编辑器；收起前先提交合法输入。
+    fn toggle_limits(
+        &mut self,
+        provider: &str,
+        model: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (provider.to_owned(), model.to_owned());
+        if self.limits_edit.as_ref() == Some(&key) {
+            if self.commit_fields(cx) {
+                self.limits_edit = None;
+                self.limits_error = None;
+            }
+            cx.notify();
+            return;
+        }
+        if !self.commit_fields(cx) {
+            cx.notify();
+            return;
+        }
+        let limits = self
+            .draft
+            .model_entry(provider, model)
+            .map_or_else(agent::model::ModelLimits::default, |entry| entry.limits);
+        // 先清空旧编辑器再写值：写入会触发订阅，此时不应再写回旧模型。
+        self.limits_edit = None;
+        self.limits_error = None;
+        self.limits_window.update(cx, |state, cx| {
+            state.set_value(limit_value(limits.context_window), window, cx);
+        });
+        self.limits_output.update(cx, |state, cx| {
+            state.set_value(limit_value(limits.max_output_tokens), window, cx);
+        });
+        self.limits_edit = Some(key);
+        cx.notify();
     }
 
     /// 追加一个提供商并展开它。
@@ -344,6 +411,14 @@ impl ModelsForm {
             return;
         }
         self.draft.remove_model(provider, model);
+        if self
+            .limits_edit
+            .as_ref()
+            .is_some_and(|(entry, name)| entry.as_str() == provider && name.as_str() == model)
+        {
+            self.limits_edit = None;
+            self.limits_error = None;
+        }
         cx.notify();
     }
 
@@ -395,6 +470,10 @@ impl ModelsForm {
             Ok(models) => {
                 let count = models.len();
                 self.draft.replace_models(provider, models);
+                if self.limits_edit.as_ref().is_some_and(|(entry, _)| entry.as_str() == provider) {
+                    self.limits_edit = None;
+                    self.limits_error = None;
+                }
                 self.status = ModelsStatus::Fetched {
                     provider: provider.to_owned(),
                     count,
@@ -503,16 +582,48 @@ impl ModelsForm {
 
     /// 把输入框内容写回草稿中的展开项；失败时记录提示。
     fn commit_fields(&mut self, cx: &App) -> bool {
-        match self.write_fields(cx) {
-            Ok(()) => {
-                self.error = None;
-                true
-            }
-            Err(reason) => {
-                self.error = Some(reason.into());
-                false
-            }
+        if let Err(reason) = self.write_fields(cx) {
+            self.error = Some(reason.into());
+            return false;
         }
+        if let Err(reason) = self.write_limits(cx) {
+            self.limits_error = Some(reason.into());
+            return false;
+        }
+        self.error = None;
+        self.limits_error = None;
+        true
+    }
+
+    /// 解析当前限制编辑器中的输入；仅在编辑器打开时调用。
+    fn read_limits(&self, cx: &App) -> Result<agent::model::ModelLimits, String> {
+        let window_text = self.limits_window.read(cx).value();
+        let output_text = self.limits_output.read(cx).value();
+        let window = parse_limit(&window_text, "上下文窗口")?;
+        let output = parse_limit(&output_text, "最大输出")?;
+        let limits = agent::model::ModelLimits {
+            context_window: window,
+            max_output_tokens: output,
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+
+    /// 把限制输入写回草稿；非法或输出超过窗口时保持不变。
+    fn write_limits(&mut self, cx: &App) -> Result<(), String> {
+        let Some((provider, model)) = self.limits_edit.clone() else {
+            return Ok(());
+        };
+        let limits = self.read_limits(cx)?;
+        self.draft.set_model_limits(&provider, &model, limits)
+    }
+
+    /// 对话框模式下即时校验限制输入，只更新提示、不写草稿。
+    fn validate_limits(&mut self, cx: &App) {
+        if self.limits_edit.is_none() {
+            return;
+        }
+        self.limits_error = self.read_limits(cx).err().map(Into::into);
     }
 
     /// 把输入框内容写入草稿；重名等冲突返回原因。
@@ -523,6 +634,12 @@ impl ModelsForm {
         let name = self.name.read(cx).value().trim().to_owned();
         if !name.is_empty() && name != provider {
             self.draft.rename_provider(&provider, &name)?;
+            // 限制编辑器以提供商名称作键，重命名后同步更新，避免写回旧名称。
+            if let Some((entry, model)) = self.limits_edit.clone()
+                && entry == provider
+            {
+                self.limits_edit = Some((name.clone(), model));
+            }
             self.expanded = Some(name);
         }
         let Some(current) = self.expanded.clone() else {
@@ -542,6 +659,9 @@ impl ModelsForm {
 
     /// 把草稿中的展开项写入输入框，并清空待添加的模型标识。
     fn reload_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 切换提供商后旧的限制编辑器不再对应任何行，先清空，避免写回错误模型。
+        self.limits_edit = None;
+        self.limits_error = None;
         let (name, base_url, api_key) =
             match self.expanded.as_deref().and_then(|provider| self.draft.provider_named(provider))
             {
@@ -903,6 +1023,82 @@ impl ModelsForm {
                         move |this, _, _, cx| this.remove_model(&key, &id, cx)
                     }));
 
+                let limits_active = self.limits_edit.as_ref().is_some_and(|(entry, name)| {
+                    entry.as_str() == provider && name.as_str() == model.as_str()
+                });
+                let limits = entry.limits;
+                let limits_label = limits_summary(limits);
+                let limits_button = Button::new(model_id("model-limits", provider, model))
+                    .outline()
+                    .border_2()
+                    .xsmall()
+                    .label(limits_label.clone())
+                    .selected(limits_active)
+                    .toggled(limits_active)
+                    .tooltip("编辑上下文窗口与最大输出")
+                    .accessibility_label(format!("模型「{model}」的上下文限制：{limits_label}"))
+                    .on_click(cx.listener({
+                        let key = provider.to_owned();
+                        let id = model.clone();
+                        move |this, _, window, cx| this.toggle_limits(&key, &id, window, cx)
+                    }));
+                let limits_button = if limits_active {
+                    crate::ui::tinted(limits_button, crate::ui::Tone::Accent, cx)
+                } else {
+                    limits_button
+                };
+                let limits_editor = limits_active.then(|| {
+                    v_flex()
+                        .gap_1()
+                        .pl_6()
+                        .w_full()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .child(div().flex_1().min_w_0().child(field(
+                                    "上下文窗口",
+                                    input_frame(
+                                        &self.limits_window,
+                                        "model-limit-window",
+                                        true,
+                                        cx,
+                                    ),
+                                    cx,
+                                )))
+                                .child(div().flex_1().min_w_0().child(field(
+                                    "最大输出",
+                                    input_frame(
+                                        &self.limits_output,
+                                        "model-limit-output",
+                                        true,
+                                        cx,
+                                    ),
+                                    cx,
+                                ))),
+                        )
+                        .when_some(self.limits_error.clone(), |this, error| {
+                            this.child(
+                                div()
+                                    .id(model_id("model-limit-error", provider, model))
+                                    .role(Role::Status)
+                                    .test_support()
+                                    .aria_label(error.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child(error),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("留空表示未知；最大输出不能超过上下文窗口。"),
+                        )
+                        .into_any_element()
+                });
+
                 let inputs = entry.inputs();
                 let outputs = entry.outputs();
                 let mut toggles = h_flex().items_center().gap_1().pl_6().flex_wrap();
@@ -929,9 +1125,11 @@ impl ModelsForm {
                             .w_full()
                             .child(name)
                             .child(toggle)
+                            .child(limits_button)
                             .child(remove),
                     )
                     .child(toggles)
+                    .when_some(limits_editor, |this, editor| this.child(editor))
                     .into_any_element()
             })
             .collect();
@@ -1227,6 +1425,46 @@ fn parse_headers(text: &str) -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
+/// 限制输入的展示文本：未知明确写「未知」，不渲染成 0。
+fn limits_summary(limits: agent::model::ModelLimits) -> String {
+    let text = |value: Option<std::num::NonZeroU32>| {
+        value.map_or_else(|| "未知".to_owned(), |value| short_tokens(value.get()))
+    };
+    format!("窗口 {} · 输出 {}", text(limits.context_window), text(limits.max_output_tokens))
+}
+
+/// 大数值改成紧凑文本，避免模型行被长数字撑开。
+fn short_tokens(value: u32) -> String {
+    if value < 1_000 {
+        value.to_string()
+    } else if value < 1_000_000 {
+        if value.is_multiple_of(1_000) {
+            format!("{}k", value / 1_000)
+        } else {
+            format!("{:.1}k", f64::from(value) / 1_000.0)
+        }
+    } else if value.is_multiple_of(1_000_000) {
+        format!("{}M", value / 1_000_000)
+    } else {
+        format!("{:.1}M", f64::from(value) / 1_000_000.0)
+    }
+}
+
+/// 把已知限制渲染为输入框文本；未知用空字符串表示。
+fn limit_value(limit: Option<std::num::NonZeroU32>) -> String {
+    limit.map_or_else(String::new, |value| value.get().to_string())
+}
+
+/// 解析限制输入：空文本表示清除，必须是非零十进制整数。
+fn parse_limit(text: &str, label: &str) -> Result<Option<std::num::NonZeroU32>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value = trimmed.parse::<u32>().map_err(|_| format!("{label}必须是正整数"))?;
+    std::num::NonZeroU32::new(value).map(Some).ok_or_else(|| format!("{label}必须大于 0"))
+}
+
 /// 提供商卡片之间的分隔线。
 ///
 /// 组件自带的 `Separator` 将粗细写死为 1px 且不可配置，因此自绘：
@@ -1264,7 +1502,35 @@ fn model_id(part: &str, provider: &str, model: &str) -> ElementId {
 
 #[cfg(test)]
 mod tests {
-    use super::ModelsStatus;
+    use super::{ModelsForm, ModelsStatus, limits_summary, parse_limit};
+    use crate::config::{Config, ModelEntry, Provider};
+    use crate::session::Session;
+    use crate::ui::conversation::Conversation;
+    use agent::model::ModelLimits;
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        AppContext as _, Context, Entity, IntoElement, Render, TestAppContext, Window, px, size,
+    };
+
+    fn test_config() -> Config {
+        let mut config = Config::default();
+        let mut provider = Provider::new("p", "https://example.test/v1", "key");
+        provider.models = vec![ModelEntry::text("m")];
+        config.add_provider(provider).expect("provider");
+        config
+    }
+
+    struct ModelsHost {
+        form: Entity<ModelsForm>,
+        _session: Entity<Session>,
+    }
+
+    impl Render for ModelsHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.form.clone()
+        }
+    }
 
     #[test]
     fn fetch_status_is_reported_per_provider() {
@@ -1293,5 +1559,97 @@ mod tests {
         assert!(failed.is_failed("b"));
         assert!(!failed.is_failed("a"));
         assert_eq!(failed.line("b"), Some("拉取失败：离线".to_owned()));
+    }
+
+    #[test]
+    fn empty_limits_clear_and_non_positive_values_are_rejected() {
+        assert_eq!(parse_limit("", "窗口"), Ok(None));
+        assert_eq!(parse_limit("  ", "窗口"), Ok(None));
+        assert_eq!(
+            parse_limit("128000", "窗口").map(|value| value.map(|value| value.get())),
+            Ok(Some(128_000))
+        );
+        assert_eq!(parse_limit("0", "窗口"), Err("窗口必须大于 0".to_owned()));
+        assert_eq!(parse_limit("abc", "窗口"), Err("窗口必须是正整数".to_owned()));
+    }
+
+    #[test]
+    fn unknown_limits_are_labelled_instead_of_zero() {
+        assert_eq!(limits_summary(ModelLimits::default()), "窗口 未知 · 输出 未知");
+        let limits = ModelLimits {
+            context_window: std::num::NonZeroU32::new(128_000),
+            max_output_tokens: std::num::NonZeroU32::new(8_192),
+        };
+        assert_eq!(limits_summary(limits), "窗口 128k · 输出 8.2k");
+    }
+
+    /// 非法限制就地报错且不写草稿；合法值与清空都通过同一提交路径。
+    #[gpui_kit::test]
+    fn limits_are_validated_before_writing_the_draft(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut built = None;
+        // 面板不是可滚动容器；给足窗口高度，让限制编辑器落在视口内。
+        let handle = cx.open_window(size(px(900.), px(2000.)), |window, cx| {
+            let config = test_config();
+            let conversation = cx.new(Conversation::new);
+            let session = cx.new(|_| Session::new(config.clone(), conversation));
+            let form =
+                cx.new(|cx| ModelsForm::new(window, &config, session.downgrade(), false, cx));
+            built = Some(form.clone());
+            let host = cx.new(|_| ModelsHost {
+                form,
+                _session: session,
+            });
+            Root::new(host, window, cx)
+        });
+        let form = built.expect("model form");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            form.update(cx, |form, cx| form.toggle_limits("p", "m", window, cx));
+            window.render_frame(cx);
+            assert!(window.find("model-limit-window").visible());
+
+            // 输出大于窗口：就地提示，草稿保持未知。
+            form.update(cx, |form, cx| {
+                form.limits_window.update(cx, |state, cx| {
+                    state.set_value("1000".to_owned(), window, cx);
+                });
+                form.limits_output.update(cx, |state, cx| {
+                    state.set_value("2000".to_owned(), window, cx);
+                });
+            });
+            assert!(!form.update(cx, |form, cx| form.commit_fields(cx)));
+            assert!(form.read(cx).limits_error.is_some());
+            assert!(form.read(cx).draft.model_entry("p", "m").unwrap().limits.is_unknown());
+            window.render_frame(cx);
+            assert!(window.find("model-limit-error:p/m").visible());
+
+            // 合法值写回草稿。
+            form.update(cx, |form, cx| {
+                form.limits_window.update(cx, |state, cx| {
+                    state.set_value("128000".to_owned(), window, cx);
+                });
+                form.limits_output.update(cx, |state, cx| {
+                    state.set_value("8192".to_owned(), window, cx);
+                });
+            });
+            assert!(form.update(cx, |form, cx| form.commit_fields(cx)));
+            let limits = form.read(cx).draft.model_entry("p", "m").unwrap().limits;
+            assert_eq!(limits.context_window.map(std::num::NonZeroU32::get), Some(128_000));
+            assert_eq!(limits.max_output_tokens.map(std::num::NonZeroU32::get), Some(8_192));
+
+            // 留空清除。
+            form.update(cx, |form, cx| {
+                form.limits_window.update(cx, |state, cx| {
+                    state.set_value(String::new(), window, cx);
+                });
+                form.limits_output.update(cx, |state, cx| {
+                    state.set_value(String::new(), window, cx);
+                });
+            });
+            assert!(form.update(cx, |form, cx| form.commit_fields(cx)));
+            assert!(form.read(cx).draft.model_entry("p", "m").unwrap().limits.is_unknown());
+        })
+        .unwrap();
     }
 }

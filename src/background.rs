@@ -18,6 +18,8 @@ pub enum BackgroundEvent {
     ShowPreferences,
     /// 切换到指定会话。
     OpenSession(String),
+    /// 新建会话。
+    NewSession,
     /// 退出应用。
     Quit,
     /// 按住说话开始。
@@ -198,6 +200,7 @@ mod windows_impl {
 
     const WM_TRAY: u32 = WM_APP + 1;
     const ID_SHOW: usize = 1001;
+    const ID_NEW_SESSION: usize = 1002;
     const ID_PREFERENCES: usize = 1003;
     const ID_QUIT: usize = 1004;
     /// 会话菜单项的起始命令号。
@@ -481,6 +484,7 @@ mod windows_impl {
             let _ = AppendMenuW(menu, MF_POPUP, sessions_menu.0 as usize, PCWSTR(label.as_ptr()));
         }
 
+        let _ = AppendMenuW(menu, MF_STRING, ID_NEW_SESSION, w!("新建会话"));
         let _ = AppendMenuW(menu, MF_STRING, ID_PREFERENCES, w!("偏好设置"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("退出"));
@@ -506,6 +510,7 @@ mod windows_impl {
         let command = command.0 as usize;
         match command {
             ID_SHOW => send(BackgroundEvent::Show),
+            ID_NEW_SESSION => send(BackgroundEvent::NewSession),
             ID_PREFERENCES => send(BackgroundEvent::ShowPreferences),
             ID_QUIT => send(BackgroundEvent::Quit),
             command if command >= ID_SESSION => {

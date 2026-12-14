@@ -10,8 +10,8 @@ use std::time::Duration;
 use super::Haloeth;
 use super::WINDOW_SIZE;
 use super::tests::{
-    ScriptedModel, configure, final_answer, open_shell, preferences_handle, settle_alert,
-    settle_preferences, tool_call, wait_for_status,
+    ScriptedModel, configure, final_answer, open_shell, open_shell_in, preferences_handle,
+    settle_alert, settle_preferences, tool_call, wait_for_status,
 };
 
 /// 投递一条远程命令并等待界面线程处理完毕。
@@ -34,6 +34,82 @@ fn dispatch(
         }
     }
     panic!("远程命令未回传");
+}
+
+#[gpui_kit::test]
+fn remote_open_and_new_block_on_save_failure(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::session_store::SessionStore::new(root.path());
+    let (haloeth, _) = open_shell_in(cx, WINDOW_SIZE, store.clone());
+    let first = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
+    let second = store.create(None, None).unwrap();
+    let first_path = root.path().join(format!("{first}.json"));
+    let second_path = root.path().join(format!("{}.json", second.id));
+    let blocked = br#"{"version":999}"#;
+    std::fs::write(&first_path, blocked).unwrap();
+    let second_bytes = std::fs::read(&second_path).unwrap();
+    cx.update(|cx| {
+        haloeth.update(cx, |this, cx| {
+            this.conversation.update(cx, |conversation, cx| {
+                conversation.push(crate::ui::conversation::ChatRole::User, "保留在当前会话", cx);
+            });
+        });
+    });
+
+    let open = || remote::Command::SessionOpen {
+        id: second.id.clone(),
+    };
+    for command in [open(), remote::Command::SessionNew] {
+        let error = dispatch(cx, &haloeth, command).unwrap_err();
+        assert_eq!(error.code, remote::ErrorCode::Internal);
+        assert!(error.message.contains("保存会话失败"));
+        assert_eq!(cx.update(|cx| haloeth.read(cx).active_id().to_owned()), first);
+        assert_eq!(std::fs::read(&first_path).unwrap(), blocked);
+        assert_eq!(std::fs::read(&second_path).unwrap(), second_bytes);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    std::fs::remove_file(&first_path).unwrap();
+    let opened = dispatch(cx, &haloeth, open()).unwrap();
+    assert_eq!(opened["id"].as_str(), Some(second.id.as_str()));
+    assert_eq!(store.load(&first).unwrap().message_count(), 1);
+    assert_eq!(std::fs::read(&second_path).unwrap(), second_bytes);
+}
+
+#[gpui_kit::test]
+fn remote_delete_retries_attachments_without_reviving_the_deleted_session(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::session_store::SessionStore::new(root.path());
+    let (haloeth, _) = open_shell_in(cx, WINDOW_SIZE, store.clone());
+    let (first, attachments) = cx.update(|cx| {
+        let this = haloeth.read(cx);
+        (this.active_id().to_owned(), this.attachments_root(cx))
+    });
+    std::fs::create_dir(&attachments).unwrap();
+    let blocked = attachments.join(&first);
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let delete = || remote::Command::SessionDelete {
+        id: first.clone(),
+    };
+    let error = dispatch(cx, &haloeth, delete()).unwrap_err();
+    assert_eq!(error.code, remote::ErrorCode::Internal);
+    assert!(error.message.contains("会话已删除，附件清理失败"));
+    let next = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
+    assert_ne!(next, first);
+    assert!(store.load(&next).is_ok());
+    assert!(store.load(&first).is_err());
+
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("remainder"), b"attachment").unwrap();
+    dispatch(cx, &haloeth, delete()).unwrap();
+    assert!(!blocked.exists());
+    cx.update(|cx| haloeth.update(cx, Haloeth::save_active)).unwrap();
+    assert!(store.load(&first).is_err());
+    assert_eq!(store.list().len(), 1);
+    assert_eq!(cx.update(|cx| haloeth.read(cx).active_id().to_owned()), next);
 }
 
 /// 注入脚本模型，供远程命令驱动的运行使用。
@@ -551,7 +627,10 @@ fn dropping_files_attaches_them_to_the_composer(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    let session_id = cx.update(|cx| haloeth.read(cx).active_id().to_owned());
+    let attachments = cx.update(|cx| {
+        let this = haloeth.read(cx);
+        this.attachments_root(cx).join(this.active_id())
+    });
     cx.update(|cx| {
         let value = haloeth.read(cx).composer.read(cx).buffer().read(cx).value().to_string();
         assert!(value.contains("[附件] "), "输入框包含引用：{value}");
@@ -564,7 +643,7 @@ fn dropping_files_attaches_them_to_the_composer(cx: &mut TestAppContext) {
     });
 
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(crate::remote::attachments_dir(false).join(session_id));
+    let _ = std::fs::remove_dir_all(attachments);
 }
 
 /// 增量续接：游标可覆盖时按原序号补发，否则回退快照。

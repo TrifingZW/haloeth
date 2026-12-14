@@ -8,6 +8,7 @@
 //! - 主色：当前选中
 
 pub mod composer;
+pub mod context;
 pub mod conversation;
 pub mod image_viewer;
 

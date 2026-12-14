@@ -12,13 +12,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Haloeth;
-use crate::session_store::{SessionStore, SessionSummary};
+use crate::session_store::{SessionList, SessionListIssue, SessionStore};
 use crate::ui::input_frame;
 
 /// 会话对话框：列表与当前会话的标题编辑。
 pub struct SessionsForm {
     store: SessionStore,
-    entries: Vec<SessionSummary>,
+    list: SessionList,
     active: String,
     rename: Entity<InputState>,
     error: Option<SharedString>,
@@ -36,7 +36,7 @@ impl SessionsForm {
     ) -> Self {
         let rename = cx.new(|cx| InputState::new(window, cx).placeholder("重命名当前会话"));
         Self {
-            entries: store.list(),
+            list: store.list_with_issues(),
             store,
             active: active.to_owned(),
             rename,
@@ -50,7 +50,7 @@ impl SessionsForm {
         if let Some(haloeth) = self.haloeth.upgrade() {
             self.active = haloeth.read(cx).active_id().to_owned();
         }
-        self.entries = self.store.list();
+        self.list = self.store.list_with_issues();
         cx.notify();
     }
 
@@ -59,12 +59,10 @@ impl SessionsForm {
         let Some(haloeth) = self.haloeth.upgrade() else {
             return;
         };
-        haloeth.update(cx, |haloeth, cx| haloeth.open_session(id, cx));
-        if self.haloeth.upgrade().is_some_and(|haloeth| haloeth.read(cx).active_id() != id) {
-            self.error = Some("运行中不能切换会话，请先停止。".into());
-        } else {
-            self.error = None;
-        }
+        self.error = haloeth
+            .update(cx, |haloeth, cx| haloeth.open_session(id, cx))
+            .err()
+            .map(|error| error.to_string().into());
         self.refresh(cx);
     }
 
@@ -73,9 +71,8 @@ impl SessionsForm {
         let Some(haloeth) = self.haloeth.upgrade() else {
             return;
         };
-        let busy = haloeth.read(cx).session.read(cx).status().is_busy();
-        haloeth.update(cx, Haloeth::create_session);
-        self.error = busy.then(|| "运行中不能新建会话，请先停止。".into());
+        self.error =
+            haloeth.update(cx, Haloeth::create_session).err().map(|error| error.to_string().into());
         self.refresh(cx);
     }
 
@@ -84,17 +81,10 @@ impl SessionsForm {
         let Some(haloeth) = self.haloeth.upgrade() else {
             return;
         };
-        let result = haloeth.update(cx, |haloeth, cx| haloeth.delete_session(id, cx));
-        match result {
-            Ok(()) => {
-                self.error = None;
-                self.refresh(cx);
-            }
-            Err(reason) => {
-                self.error = Some(reason.into());
-                cx.notify();
-            }
-        }
+        self.error =
+            haloeth.update(cx, |haloeth, cx| haloeth.delete_session(id, cx)).err().map(Into::into);
+        // 清理附件失败也可能已删除会话记录并切换当前项。
+        self.refresh(cx);
     }
 
     /// 重命名当前会话。
@@ -153,7 +143,30 @@ impl SessionsForm {
 impl Render for SessionsForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let entries = self.entries.clone();
+        let entries = self.list.sessions.clone();
+        let issues = self
+            .list
+            .issues
+            .iter()
+            .map(|issue| match issue {
+                SessionListIssue::Directory {
+                    path,
+                    message,
+                } => {
+                    format!("无法读取会话目录 {}：{message}", path.display())
+                }
+                SessionListIssue::File {
+                    path,
+                    message,
+                } => {
+                    format!("无法读取会话文件 {}：{message}", path.display())
+                }
+            })
+            .collect::<Vec<_>>();
+        let (save_pending, cleanup) = self.haloeth.upgrade().map_or_default(|haloeth| {
+            let haloeth = haloeth.read(cx);
+            (haloeth.save_error.is_some(), haloeth.pending_attachment_cleanup.clone())
+        });
         let active = self.active.clone();
 
         let rows: Vec<AnyElement> = entries
@@ -253,7 +266,55 @@ impl Render for SessionsForm {
                             .on_click(cx.listener(|this, _, window, cx| this.rename(window, cx))),
                     ),
             )
-            .when(rows.is_empty(), |this| {
+            .when(save_pending, |this| {
+                this.child(
+                    Button::new("sessions-retry-save")
+                        .outline()
+                        .border_2()
+                        .label("重试保存当前会话")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(haloeth) = this.haloeth.upgrade() {
+                                this.error =
+                                    haloeth.update(cx, Haloeth::save_active).err().map(Into::into);
+                                this.refresh(cx);
+                            }
+                        })),
+                )
+            })
+            .when(!issues.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .id("sessions-list-issues")
+                        .role(Role::Status)
+                        .test_support()
+                        .aria_label("部分会话无法读取")
+                        .children(issues.into_iter().map(|message| {
+                            div().text_xs().text_color(cx.theme().danger).child(message)
+                        })),
+                )
+            })
+            .children(cleanup.into_iter().map(|(id, error)| {
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(error),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("session-cleanup:{id}").into()))
+                            .outline()
+                            .border_2()
+                            .xsmall()
+                            .label("重试清理附件")
+                            .on_click(cx.listener(move |this, _, _, cx| this.delete(&id, cx))),
+                    )
+            }))
+            .when(rows.is_empty() && self.list.issues.is_empty(), |this| {
                 this.child(
                     div()
                         .id("sessions-empty")

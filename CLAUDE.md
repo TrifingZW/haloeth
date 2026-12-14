@@ -2,10 +2,11 @@
 
 ## 项目概览
 
-Haloeth 是一个 GPUI 桌面智能体，工作区包含两个 crate：
+Haloeth 是一个 GPUI 桌面智能体，工作区包含三个 crate：
 
 - `haloeth`（根 crate，二进制）：界面、会话存储、配置、运行编排。
 - `agent`（`agent/`，库）：消息模型、工具契约、模型后端、审核、记忆、MCP、Skill。
+- `remote`（`remote/`，库）：远程协议、连接服务与参考客户端，不依赖 GPUI 或代理内核。
 
 代理内核不感知文件路径与会话文件：它只收 `ContextSnapshot`，由前端负责持久化。
 
@@ -117,21 +118,23 @@ cargo run
 - 发送键：`UiConfig.send_key`（`Enter` / `SecondaryEnter`）。Composer 用 `EditorState::set_submit_on_enter` 切换默认行为，设置保存后由 `Haloeth::sync_input_preferences` 同步。
 - 输入区：`UiConfig.line_numbers` 控制行号（默认关闭）；Composer 顶部的拖动条调整高度。当前会话的审核 / 目录 / 模型 / 语音按钮在输入框上方的工具条，底部状态栏只放状态、用量与发送。
 - 思考过程是 `ActivityCard` 里标题为「思考过程」的卡片：灰色斜体、正文字体，与最终答复（默认字体与颜色）区分；这类卡片不显示状态文字与展开按钮。
-- 用量：`Session::usage_by_model` 按运行模型累计；状态栏 Token 胶囊的 tooltip 列出各模型用量。总量 = 上下文步骤用量 + `extra_usage`（生成类工具，跨运行累计；加载会话时用 `file.usage − steps_usage` 反推）。
+- 用量：`Session` 用 `UsageLedger` 从 `RunMeter` 的实报累计总量与分模型用量；状态栏 Token 胶囊的 tooltip 列出各模型用量。恢复会话时只读取 `file.usage` 与 `usage_by_model`，不再从上下文步骤反推，也不把估算计入实耗。
 - Release 构建用 `windows_subsystem = "windows"` 去掉控制台；Debug 保留控制台查看日志。
 
 ### 运行链路
 
 ```
 Composer 提交 → Conversation 写用户消息 → Session::submit
-  → Tokio 运行时任务：构建模型 → prepare_tools（内置 + MCP）→ Agent::new
-  → restore_context → Agent::run
+  → Tokio 运行时任务：构建模型 → prepare_tools（内置 + MCP + Skill）→ Agent::new
+  → restore_context → Agent::run_with_cancel
+  → 每步：select 按预算成组选择完整历史 → 可选前缀摘要 → 最终请求
   → Event 通道回到 UI 执行器 → Conversation / 状态栏
   → finish：快照写回 Session → 状态变化触发自动保存
 ```
 
 - `Event`：`Delta`（文本）、`Step`（整步完成，持久化与用量）、`Activity`（思考/工具/审批/计划）。
-- 审批门与运行任务共享事件发送端；`Agent::close_events()` 在运行结束释放发送端，消费侧才能看到通道关闭。
+- 审批门与运行任务共享事件发送端；运行结束释放发送端，消费侧排空事件后按轮次提交终态。
+- 从运行准备起共享一次取消信号：停止可中断准备、模型生成与审批等待，不再启动后续工具。已开始的调用保留真实观测，不承诺回滚。
 - 工具调用顺序固定为：查找 → 校验参数 → 审核 → 执行。参数不合法不产生审批请求。
 - 可恢复错误作为观测回灌；`Denied` / `Cancelled` 不附重试提示。
 
@@ -139,7 +142,9 @@ Composer 提交 → Conversation 写用户消息 → Session::submit
 
 - `agent::runtime::persist::ContextSnapshot` 只含步骤；系统提示每次重建。
 - 系统提示包含 `## File permissions` 段落：会话授权的目录随每次运行传入（`Agent::with_workspace`）。没有授权时告诉模型「没有固定工作区，按用户需求判断，写入前询问」；有授权时说明这些目录优先可用，但以用户要求为准。
-- `src/session_store.rs` 负责 `SessionFile` 的原子读写；`Conversation` 负责显示记录的导出与恢复。
+- `src/session_store.rs` 负责 `SessionFile` 的原子读写；`Conversation` 负责显示记录的导出与恢复。列表能同时返回有效会话和读取错误，未知版本不回写。会话与嵌套 `ContextSnapshot` 当前均为 v1：加载时同时校验外层与上下文版本，保存前复核内存中的版本，并在替换磁盘前重读目标文件，避免旧内存覆盖更高版本；未知版本只报读取错误，不迁移、不改名、不写回。摘要缓存等派生数据可重建，损坏时只丢弃缓存。
+- `src/config.rs` 原子替换 TOML；只有配置文件缺失才使用环境或默认配置。读取或解析失败时保留原件并禁止保存，修复或移走已备份的原件后重新加载。
+- 桌面、托盘和远程共用 `Haloeth` 的会话切换入口，当前会话落盘失败时保留内存修改，不继续切换或新建。正常退出保存失败时由用户决定重试、返回或明确放弃。
 - 显示记录与执行上下文分开保存，恢复时互不补写，避免重复消息或重复上下文。
 
 ### 审核
@@ -158,6 +163,9 @@ Composer 提交 → Conversation 写用户消息 → Session::submit
 - 思考型模型（DeepSeek `deepseek-flash`、`deepseek-v4-pro`）只接受 `auto` 或省略；发送 `required` 会返回 400。
 - 每个提供商保存 `protocol`（`openai-chat` / `anthropic-messages`）、自定义请求头、额外请求体与 `max_tokens`；`agent::model::openai::build_model` 按协议构造模型，会话与审核器都走它。
 - 每个模型条目带输入 / 输出模态（`text` / `image` / `audio` / `video`）；所有模型选择器用 `Config::models_with` 过滤：对话与审核 = 文本→文本，ASR = 音频→文本，TTS = 文本→音频，生成工具 = 文本→图像/视频/音频。
+- 每个模型条目还可声明 `ModelLimits`（上下文窗口、最大输出）；两项均为可选，旧配置缺省视为未知。能力声明只用于预算与限幅，未声明时保持原有请求行为。
+- 请求预算由 `Model::budget` 基于最终协议请求体估算（`agent/src/model/budget.rs`），用于动作、计划、兜底、审核与摘要；估算值不进入实耗账本。
+- 历史选择在 `agent/src/runtime/select.rs`：只裁剪本次请求投影，工具调用与结果按 ID 成组；`agent/src/runtime/summary.rs` 只摘要被省略的原始前缀，缓存可重建。
 - 模型请求前按 `HttpModelOptions.input_modalities` 裁剪消息；工具结果里的媒体块在 OpenAI 投影中拆到随后的用户消息，Anthropic 放进 `tool_result`。
 - 内置提供商预设见 `src/config.rs::PROVIDER_PRESETS`。
 
@@ -204,7 +212,7 @@ Composer 提交 → Conversation 写用户消息 → Session::submit
 - TLS：`[remote].tls` 开启后由 `remote::tls::self_signed` 生成证书（真实配置写 `Haloeth/remote-tls`，测试写临时目录），服务改用 `wss://`，配对串追加证书指纹 `fp`；页面缓存的指纹来自桥。
 - 配置在 `[remote]`：`enabled` / `port` / `bind` / `tls` / `devices`（只存 `token_hash`）；`Haloeth::sync_remote` 是唯一同步入口（设备表 + 启停服务），偏好页每次提交后调用。
 - 增量续接：`session.resume` 由 `Haloeth::apply_remote_command` 查询桥的历史环形缓冲（容量 = `BROADCAST_CAPACITY`）；会话不匹配或历史不覆盖游标时回退 `transcript.reset`（快照取实时状态）。回放由连接写任务执行（`biased` 优先），保证与实时通知同序；重复帧由客户端游标丢弃。
-- 参考客户端：`remote::client`（`connect` / `connect_pinned`）、`examples/remote-cli.rs` 与 `remote/web/index.html`（`GET /` 直接托管，内联样式与脚本）；连接与页面投递均在 `remote` 的 e2e 中断言。
+- 参考客户端：`remote::client`（`connect` / `connect_pinned`）、`examples/remote-cli.rs` 与 `remote/web/index.html`（`GET /` 直接托管，内联样式与脚本）。Web 每条连接只发一次 `hello`，成功应用首份 `transcript.reset` 后才开放操作；鉴权失败或设备撤销时回到配对。
 
 ## 测试
 
@@ -214,6 +222,7 @@ Composer 提交 → Conversation 写用户消息 → Session::submit
 - 跨 Tokio 运行时的事件测试先调用 `cx.executor().allow_parking()`。
 - MCP 测试用 `rmcp` 的 server feature 与 `tokio::io::duplex` 进程内对端。
 - 远程：`remote` crate 的 `wire`（黄金快照）与 `e2e`（回环连接）；UI 侧 `app/remote_tests.rs` 直接驱动桥的命令通道并订阅通知流。
+- Web 离线交互：用浏览器打开 `remote/web/index.offline-test.html` 并选取同目录 `index.html`，以模拟 WebSocket 驱动页面脚本，不需要启动服务。
 
 ## 已知边界
 

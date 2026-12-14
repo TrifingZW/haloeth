@@ -56,9 +56,7 @@ impl AccessForm {
             if let Some(session) = self.session.upgrade() {
                 session.update(cx, |session, cx| session.set_always_allow(rules, cx));
             }
-            if let Some(haloeth) = self.haloeth.upgrade() {
-                haloeth.update(cx, Haloeth::save_active);
-            }
+            self.save_changes(cx);
             cx.notify();
         }
     }
@@ -73,10 +71,14 @@ impl AccessForm {
         if let Some(session) = self.session.upgrade() {
             session.update(cx, |session, cx| session.set_grants(grants, cx));
         }
-        if let Some(haloeth) = self.haloeth.upgrade() {
-            haloeth.update(cx, Haloeth::save_active);
-        }
+        self.save_changes(cx);
         cx.notify();
+    }
+
+    fn save_changes(&mut self, cx: &mut Context<Self>) {
+        if let Some(haloeth) = self.haloeth.upgrade() {
+            self.error = haloeth.update(cx, Haloeth::save_active).err().map(Into::into);
+        }
     }
 
     /// 添加一条授权。
@@ -122,6 +124,8 @@ impl AccessForm {
 impl Render for AccessForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let save_pending =
+            self.haloeth.upgrade().is_some_and(|haloeth| haloeth.read(cx).save_error.is_some());
         let grants = self.grants(cx);
         let rows: Vec<AnyElement> = grants
             .iter()
@@ -322,10 +326,25 @@ impl Render for AccessForm {
                 )
             })
             .child(
-                h_flex().justify_end().child(
-                    cancel_button("access-close", "关闭", cx)
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                ),
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .when(save_pending, |this| {
+                        this.child(
+                            Button::new("access-retry-save")
+                                .outline()
+                                .border_2()
+                                .label("重试保存")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_changes(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        cancel_button("access-close", "关闭", cx)
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
             )
     }
 }

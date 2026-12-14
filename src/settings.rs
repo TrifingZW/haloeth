@@ -467,7 +467,7 @@ impl SettingsForm {
         self.haloeth
             .update(cx, |haloeth, cx| {
                 haloeth.sync_input_preferences(cx);
-                haloeth.save_active(cx);
+                let _ = haloeth.save_active(cx);
             })
             .ok();
         true
@@ -982,6 +982,39 @@ impl SettingsForm {
                     )
                     .child(
                         div().text_xs().text_color(muted).child("输入框上方拖动条可以调整高度。"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        tinted(
+                            Button::new("settings-auto-compact").outline().border_2().xsmall(),
+                            if self.draft.auto_compact {
+                                Tone::Success
+                            } else {
+                                Tone::Danger
+                            },
+                            cx,
+                        )
+                        .label(if self.draft.auto_compact {
+                            "自动压缩：开启"
+                        } else {
+                            "自动压缩：关闭"
+                        })
+                        .selected(self.draft.auto_compact)
+                        .toggled(self.draft.auto_compact)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.draft.auto_compact = !this.draft.auto_compact;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("历史超出上下文窗口时自动生成摘要，会产生额外模型调用。"),
                     ),
             )
             .child(

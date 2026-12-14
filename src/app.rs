@@ -26,14 +26,19 @@ use gpui_kit::{
     *,
 };
 
+use std::rc::Rc;
+
 use crate::audio::{ConfiguredRecognizer, TtsService, TtsSettings};
 use crate::remote::{BridgeStatus, RemoteBridge, RemoteCommand};
-use crate::session::{Session, Status};
+use crate::session::{CompactState, Session, Status};
 use crate::session_store::{SessionFile, SessionStore};
 use crate::settings::models::ModelsForm;
 use crate::settings::preferences::{PrefSection, PreferencesWindow};
 use crate::settings::{SettingsForm, SettingsTab};
 use crate::ui::composer::{self, Composer, ComposerEvent};
+use crate::ui::context::{
+    CompactStatus, ContextAction, ContextActionHandler, ContextStatus, render_context_status,
+};
 use crate::ui::conversation::{ChatRole, Conversation, ConversationEvent};
 use crate::ui::image_viewer::ImageViewer;
 use crate::ui::{self, Tone, chip, tinted};
@@ -69,6 +74,32 @@ const WINDOW_SIZE: Size<Pixels> = size(px(480.), px(768.));
 /// 窗口最小尺寸，保证各区域在极限缩放下仍可用
 const WINDOW_MIN_SIZE: Size<Pixels> = size(px(400.), px(640.));
 
+#[derive(Debug)]
+enum SessionSwitchError {
+    Busy,
+    Load(String),
+    Storage(String),
+}
+
+impl std::fmt::Display for SessionSwitchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("运行中不能切换会话，请先停止。"),
+            Self::Load(message) | Self::Storage(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<SessionSwitchError> for RemoteError {
+    fn from(error: SessionSwitchError) -> Self {
+        match error {
+            SessionSwitchError::Busy => Self::new(ErrorCode::Busy, "运行中"),
+            SessionSwitchError::Load(message) => Self::not_found(message),
+            SessionSwitchError::Storage(message) => Self::internal(message),
+        }
+    }
+}
+
 /// Haloeth 主视图，持有窗口级保留状态
 pub(crate) struct Haloeth {
     menu_bar: Entity<AppMenuBar>,
@@ -81,6 +112,12 @@ pub(crate) struct Haloeth {
     store: SessionStore,
     /// 当前会话的文件元数据
     active: SessionFile,
+    /// 当前快照尚未落盘；重试时从当前对话重新取快照。
+    save_error: Option<SharedString>,
+    /// 不属于保存本身的切换错误（菜单和托盘没有会话表单）。
+    switch_error: Option<SharedString>,
+    /// 会话记录已删除，仅剩附件清理待重试。
+    pending_attachment_cleanup: std::collections::BTreeMap<String, String>,
     /// 标题栏展示的会话标题
     title: SharedString,
     /// 左下角快速设置面板是否展开
@@ -148,7 +185,7 @@ impl Haloeth {
         });
 
         // 启动恢复：上次会话 → 最近更新的会话 → 新建。
-        let active = Self::restore_session(&store, cx, &session, &conversation);
+        let (active, save_error) = Self::restore_session(&store, cx, &session, &conversation);
 
         let subscription = cx.subscribe_in(
             &composer,
@@ -203,7 +240,7 @@ impl Haloeth {
             if status != previous {
                 this.last_status = status;
                 if matches!(status, Status::Idle | Status::Failed | Status::AwaitingApproval) {
-                    this.save_active(cx);
+                    let _ = this.save_active(cx);
                 }
                 if status == Status::Cancelling {
                     this.tts.stop();
@@ -221,7 +258,7 @@ impl Haloeth {
                 }
             }
             if this.active.rules != session.read(cx).always_allow() {
-                this.save_active(cx);
+                let _ = this.save_active(cx);
             }
             cx.notify();
         });
@@ -236,15 +273,18 @@ impl Haloeth {
         // GPUI 默认在最后一个窗口关闭后退出；必须拦截平台层的 WM_CLOSE。
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let keep_running = this
-                .upgrade()
-                .is_some_and(|this| this.read(cx).session.read(cx).config().ui.run_in_background);
-            if keep_running {
+            let Some(this) = this.upgrade() else {
+                return true;
+            };
+            if this.read(cx).session.read(cx).config().ui.run_in_background {
                 window.minimize_window();
-                false
             } else {
-                true
+                // 平台关闭回调持有窗口借用；退出和弹窗都交给 defer。
+                window.defer(cx, move |window, cx| {
+                    this.update(cx, |this, cx| this.request_exit(window, cx));
+                });
             }
+            false
         });
 
         // 托盘与全局快捷键只在真实运行中启动，避免测试创建系统托盘项。
@@ -268,7 +308,11 @@ impl Haloeth {
                     for event in events {
                         match event {
                             background::BackgroundEvent::Quit => {
-                                let _ = this.update(cx, |_, cx| cx.quit());
+                                let haloeth = this.clone();
+                                let _ = cx.update_window(main_window, move |_, window, cx| {
+                                    let _ = haloeth
+                                        .update(cx, |this, cx| this.request_exit(window, cx));
+                                });
                             }
                             background::BackgroundEvent::Show => {
                                 let _ = cx.update_window(main_window, |_, window, _| {
@@ -287,10 +331,15 @@ impl Haloeth {
                                 let haloeth = this.clone();
                                 let _ = cx.update_window(main_window, move |_, window, cx| {
                                     let _ = haloeth.update(cx, |this, cx| {
-                                        this.open_session(&id, cx);
-                                        if this.active.id == id {
-                                            window.activate_window();
-                                        }
+                                        this.switch_from_tray(Some(&id), window, cx);
+                                    });
+                                });
+                            }
+                            background::BackgroundEvent::NewSession => {
+                                let haloeth = this.clone();
+                                let _ = cx.update_window(main_window, move |_, window, cx| {
+                                    let _ = haloeth.update(cx, |this, cx| {
+                                        this.switch_from_tray(None, window, cx);
                                     });
                                 });
                             }
@@ -316,6 +365,9 @@ impl Haloeth {
             remote,
             store,
             active,
+            save_error,
+            switch_error: None,
+            pending_attachment_cleanup: Default::default(),
             title: initial_title,
             more_open: false,
             preferences: None,
@@ -349,20 +401,17 @@ impl Haloeth {
         cx: &mut App,
         session: &Entity<Session>,
         conversation: &Entity<Conversation>,
-    ) -> SessionFile {
+    ) -> (SessionFile, Option<SharedString>) {
         let last = session.read(cx).config().storage.last_session.clone();
-        let restored = store
-            .load(&last)
-            .ok()
-            .or_else(|| store.list().first().and_then(|summary| store.load(&summary.id).ok()));
-        let mut file = if let Some(file) = restored {
-            file
+        let restored = store.load(&last).ok().or_else(|| Self::next_session(store, None));
+        let (mut file, save_error) = if let Some(file) = restored {
+            (file, None)
         } else {
-            let (provider, model) =
-                session.read(cx).config().selection().map_or((None, None), |(provider, model)| {
-                    (Some(provider.to_owned()), Some(model.to_owned()))
-                });
-            store.create(provider, model).unwrap_or_else(|_| SessionFile::new(None, None))
+            let (provider, model) = Self::default_selection(session, cx);
+            let mut file = SessionFile::new(provider, model);
+            let error =
+                store.save(&mut file).err().map(|error| format!("保存会话失败：{error}").into());
+            (file, error)
         };
         file.suggest_title();
         conversation.update(cx, |conversation, cx| {
@@ -370,13 +419,30 @@ impl Haloeth {
         });
         session.update(cx, |session, cx| {
             session.load_state(&file, cx);
-            session.remember_session(&file.id, cx);
+            if save_error.is_none() {
+                session.remember_session(&file.id, cx);
+            }
         });
-        file
+        (file, save_error)
+    }
+
+    fn next_session(store: &SessionStore, excluding: Option<&str>) -> Option<SessionFile> {
+        store
+            .list()
+            .into_iter()
+            .filter(|item| Some(item.id.as_str()) != excluding)
+            .find_map(|item| store.load(&item.id).ok())
+    }
+
+    fn default_selection(session: &Entity<Session>, cx: &App) -> (Option<String>, Option<String>) {
+        // 新会话用全局默认模型，不继承当前会话的临时选择。
+        session.read(cx).config().selection().map_or((None, None), |(provider, model)| {
+            (Some(provider.to_owned()), Some(model.to_owned()))
+        })
     }
 
     /// 保存当前会话：显示记录、执行上下文、授权与当前模型。
-    pub(crate) fn save_active(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_active(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let transcript = self.conversation.read(cx).snapshot(cx);
         let (context, usage, usage_by_model, selection, grants, rules, features, last_session) = {
             let session = self.session.read(cx);
@@ -407,58 +473,93 @@ impl Haloeth {
         self.active.suggest_title();
         self.title = SharedString::from(self.active.title.clone());
         if let Err(error) = self.store.save(&mut self.active) {
-            tracing::warn!("保存会话失败：{error}");
-            return;
+            let message = format!("保存会话失败：{error}");
+            tracing::warn!("{message}");
+            self.save_error = Some(message.clone().into());
+            cx.notify();
+            return Err(message);
         }
+        self.save_error = None;
         // 托盘菜单里的「当前对话」跟随标题与会话列表变化。
         self.refresh_tray(cx);
         if last_session != self.active.id {
             self.session.update(cx, |session, cx| session.remember_session(&self.active.id, cx));
         }
+        cx.notify();
+        Ok(())
+    }
+
+    fn save_before_switch(&mut self, cx: &mut Context<Self>) -> Result<(), SessionSwitchError> {
+        self.save_active(cx).map_err(SessionSwitchError::Storage)
     }
 
     /// 打开一个已有会话；运行中不允许切换。
-    fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.session.read(cx).status().is_busy() || id == self.active.id {
-            return;
+    fn open_session(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), SessionSwitchError> {
+        if self.session.read(cx).status().is_busy() {
+            return Err(SessionSwitchError::Busy);
         }
-        self.save_active(cx);
-        let Ok(file) = self.store.load(id) else {
-            return;
-        };
-        self.activate(file, cx);
+        if id != self.active.id {
+            self.save_before_switch(cx)?;
+            let file = self
+                .store
+                .load(id)
+                .map_err(|error| SessionSwitchError::Load(format!("无法打开会话：{error}")))?;
+            self.activate(file, cx);
+        }
+        Ok(())
     }
 
-    /// 新建一个空会话，并把它设为当前会话。
-    /// 新建会话；当前已经是空白会话时不做任何事。
-    fn create_session(&mut self, cx: &mut Context<Self>) {
+    /// 新建会话；当前已经是空白会话时不创建第二份空白记录。
+    fn create_session(&mut self, cx: &mut Context<Self>) -> Result<(), SessionSwitchError> {
         if self.session.read(cx).status().is_busy() {
-            return;
+            return Err(SessionSwitchError::Busy);
         }
         let blank = self.conversation.read(cx).message_count() == 0
             && self.session.read(cx).context().steps.is_empty();
-        if blank {
-            return;
+        self.save_before_switch(cx)?;
+        if !blank {
+            let file = self.create_blank(cx).map_err(SessionSwitchError::Storage)?;
+            self.activate(file, cx);
         }
-        self.save_active(cx);
-        self.create_blank(cx);
+        Ok(())
+    }
+
+    fn report_switch(&mut self, result: Result<(), SessionSwitchError>, cx: &mut Context<Self>) {
+        self.switch_error = result.err().and_then(|error| {
+            let message = error.to_string();
+            // 保存错误已有带重试按钮的常驻提示。
+            (self.save_error.as_deref() != Some(message.as_str())).then(|| message.into())
+        });
+        cx.notify();
+    }
+
+    fn switch_from_tray(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let result = match id {
+            Some(id) => self.open_session(id, cx),
+            None => self.create_session(cx),
+        };
+        self.report_switch(result, cx);
+        // 即使切换失败，也要把错误带到前台。
+        window.activate_window();
     }
 
     /// 切换当前模型：提供商与模型一同确定
     fn select_model(&mut self, provider: &str, model: &str, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| session.select_model(provider, model, cx));
+        let _ = self.save_active(cx);
     }
 
     /// 新会话：保存当前会话，再创建一个空的持久会话
     fn new_session(&mut self, _: &NewSession, _window: &mut Window, cx: &mut Context<Self>) {
-        self.create_session(cx);
+        let result = self.create_session(cx);
+        self.report_switch(result, cx);
     }
 
     /// 清空会话：清空对话记录与代理记忆，保留会话标识、授权与模型
     fn clear_session(&mut self, _: &ClearSession, _window: &mut Window, cx: &mut Context<Self>) {
         self.conversation.update(cx, Conversation::clear);
         self.session.update(cx, Session::clear_context);
-        self.save_active(cx);
+        let _ = self.save_active(cx);
     }
 
     /// 打开设置对话框，并定位到指定分页（测试与内部兼容入口）。
@@ -622,7 +723,7 @@ impl Haloeth {
     fn toggle_feature(&mut self, kind: config::FeatureKind, name: &str, cx: &mut Context<Self>) {
         let current = self.session.read(cx).feature_state(kind, name);
         self.session.update(cx, |session, cx| session.set_feature_state(kind, name, !current, cx));
-        self.save_active(cx);
+        let _ = self.save_active(cx);
     }
 
     /// 在独立窗口中查看图片。
@@ -684,22 +785,19 @@ impl Haloeth {
         });
         self.title = SharedString::from(file.title.clone());
         self.active = file;
+        self.last_status = self.session.read(cx).status();
+        self.save_error = None;
+        self.switch_error = None;
+        cx.notify();
         self.publish_remote_reset(cx);
         self.publish_remote_state(cx);
         self.refresh_tray(cx);
     }
 
-    /// 新建空会话但不保存当前会话（删除当前会话时使用）。
-    fn create_blank(&mut self, cx: &mut Context<Self>) {
-        // 新会话使用通用设置里的默认模型；当前会话的临时选择不继承。
-        let (provider, model) =
-            self.session.read(cx).config().selection().map_or((None, None), |(provider, model)| {
-                (Some(provider.to_owned()), Some(model.to_owned()))
-            });
-        let Ok(file) = self.store.create(provider, model) else {
-            return;
-        };
-        self.activate(file, cx);
+    /// 持久化空白会话，但尚不改变当前会话。
+    fn create_blank(&self, cx: &App) -> Result<SessionFile, String> {
+        let (provider, model) = Self::default_selection(&self.session, cx);
+        self.store.create(provider, model).map_err(|error| format!("新建会话失败：{error}"))
     }
 
     /// 删除会话；删除的是当前会话时切到下一个，没有剩余则新建。
@@ -708,25 +806,74 @@ impl Haloeth {
         id: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.pending_attachment_cleanup.contains_key(id) {
+            return self.retry_attachment_cleanup(id, cx);
+        }
         if self.session.read(cx).status().is_busy() {
             return Err("运行中不能删除会话".to_owned());
         }
-        let was_active = id == self.active.id;
-        self.store.delete(id)?;
-        // 会话附件随之清理。
-        let attachments =
-            crate::remote::attachments_dir(self.session.read(cx).persists_config()).join(id);
-        let _ = std::fs::remove_dir_all(attachments);
-        if was_active {
-            match self.store.list().first().map(|summary| summary.id.clone()) {
-                Some(next) => match self.store.load(&next) {
-                    Ok(file) => self.activate(file, cx),
-                    Err(_) => self.create_blank(cx),
-                },
-                None => self.create_blank(cx),
+        let mut created_replacement = false;
+        let next = if id == self.active.id {
+            self.store.load(id)?;
+            Some(match Self::next_session(&self.store, Some(id)) {
+                Some(file) => file,
+                None => {
+                    let file = self.create_blank(cx)?;
+                    created_replacement = true;
+                    file
+                }
+            })
+        } else {
+            None
+        };
+        if let Err(error) = self.store.delete(id) {
+            if created_replacement
+                && let Some(file) = next.as_ref()
+                && let Err(cleanup) = self.store.delete(&file.id)
+            {
+                self.refresh_tray(cx);
+                return Err(format!("{error}；撤回新建的空白会话失败：{cleanup}"));
             }
+            return Err(error);
         }
-        Ok(())
+        if let Some(file) = next {
+            self.activate(file, cx);
+        } else {
+            self.refresh_tray(cx);
+        }
+        self.retry_attachment_cleanup(id, cx)
+    }
+
+    fn retry_attachment_cleanup(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let attachments = self.attachments_root(cx).join(id);
+        let removed = std::fs::symlink_metadata(&attachments).and_then(|metadata| {
+            if metadata.is_dir() {
+                std::fs::remove_dir_all(attachments)
+            } else {
+                Err(std::io::Error::other("附件路径不是目录"))
+            }
+        });
+        let result = match removed {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                let message = format!("会话已删除，附件清理失败：{error}");
+                self.pending_attachment_cleanup.insert(id.to_owned(), message.clone());
+                Err(message)
+            }
+            _ => {
+                self.pending_attachment_cleanup.remove(id);
+                Ok(())
+            }
+        };
+        cx.notify();
+        result
+    }
+
+    fn attachments_root(&self, cx: &App) -> std::path::PathBuf {
+        if self.session.read(cx).persists_config() {
+            crate::remote::attachments_dir(true)
+        } else {
+            self.store.root().join("attachments")
+        }
     }
 
     /// 重命名当前会话。
@@ -872,7 +1019,7 @@ impl Haloeth {
             conversation.push(ChatRole::User, text.to_owned(), cx);
         });
         self.session.update(cx, |session, cx| session.submit(text.to_owned(), cx));
-        self.save_active(cx);
+        let _ = self.save_active(cx);
         self.remote.publish(Notification::MessageAppended(MessageAppended {
             role: ChatRoleDto::User,
             text: text.to_owned(),
@@ -890,7 +1037,7 @@ impl Haloeth {
         }
         grants.push(agent::approval::DirectoryGrant::new(dir, agent::tool::Access::Read));
         self.session.update(cx, |session, cx| session.set_grants(grants, cx));
-        self.save_active(cx);
+        let _ = self.save_active(cx);
         self.publish_remote_state(cx);
     }
 
@@ -904,8 +1051,7 @@ impl Haloeth {
         if paths.is_empty() {
             return;
         }
-        let persist = self.session.read(cx).persists_config();
-        let dir = crate::remote::attachments_dir(persist).join(&self.active.id);
+        let dir = self.attachments_root(cx).join(&self.active.id);
         if let Err(error) = std::fs::create_dir_all(&dir) {
             tracing::warn!("创建附件目录失败：{error}");
             return;
@@ -989,8 +1135,7 @@ impl Haloeth {
                 None => Ok(json!({ "snapshot": self.remote_snapshot(cx) })),
             },
             Command::AttachmentTarget => {
-                let persist = self.session.read(cx).persists_config();
-                let dir = crate::remote::attachments_dir(persist).join(&self.active.id);
+                let dir = self.attachments_root(cx).join(&self.active.id);
                 std::fs::create_dir_all(&dir)
                     .map_err(|error| RemoteError::internal(format!("创建附件目录失败：{error}")))?;
                 Ok(json!({ "dir": dir.display().to_string() }))
@@ -1005,9 +1150,7 @@ impl Haloeth {
                     if self.session.read(cx).status().is_busy() {
                         return Err(RemoteError::busy(original));
                     }
-                    let root =
-                        crate::remote::attachments_dir(self.session.read(cx).persists_config())
-                            .join(&self.active.id);
+                    let root = self.attachments_root(cx).join(&self.active.id);
                     let dir = std::fs::canonicalize(&root)
                         .map_err(|_| RemoteError::invalid_params("当前会话没有可用附件目录"))?;
                     for path in &attachments {
@@ -1039,25 +1182,13 @@ impl Haloeth {
                 Ok(Value::Null)
             }
             Command::SessionNew => {
-                if self.session.read(cx).status().is_busy() {
-                    return Err(RemoteError::new(ErrorCode::Busy, "运行中"));
-                }
-                self.create_session(cx);
+                self.create_session(cx)?;
                 Ok(json!({ "id": self.active.id }))
             }
             Command::SessionOpen {
                 id,
             } => {
-                if self.session.read(cx).status().is_busy() {
-                    return Err(RemoteError::new(ErrorCode::Busy, "运行中"));
-                }
-                if id != self.active.id {
-                    let Ok(file) = self.store.load(&id) else {
-                        return Err(RemoteError::not_found(format!("会话不存在：{id}")));
-                    };
-                    self.save_active(cx);
-                    self.activate(file, cx);
-                }
+                self.open_session(&id, cx)?;
                 Ok(json!({ "id": self.active.id }))
             }
             Command::SessionRename {
@@ -1069,7 +1200,9 @@ impl Haloeth {
             Command::SessionDelete {
                 id,
             } => {
-                if self.session.read(cx).status().is_busy() {
+                if !self.pending_attachment_cleanup.contains_key(&id)
+                    && self.session.read(cx).status().is_busy()
+                {
                     return Err(RemoteError::new(ErrorCode::Busy, "运行中"));
                 }
                 self.delete_session(&id, cx).map_err(RemoteError::internal)?;
@@ -1088,7 +1221,7 @@ impl Haloeth {
                     return Err(RemoteError::unknown_model(format!("{provider}/{model}")));
                 }
                 self.session.update(cx, |session, cx| session.select_model(&provider, &model, cx));
-                self.save_active(cx);
+                let _ = self.save_active(cx);
                 self.publish_remote_state(cx);
                 Ok(Value::Null)
             }
@@ -1110,7 +1243,7 @@ impl Haloeth {
                 }
                 self.session
                     .update(cx, |session, cx| session.set_feature_state(kind, name, enabled, cx));
-                self.save_active(cx);
+                let _ = self.save_active(cx);
                 self.publish_remote_state(cx);
                 Ok(Value::Null)
             }
@@ -1134,7 +1267,7 @@ impl Haloeth {
                     grants.push(agent::approval::DirectoryGrant::new(path, access));
                 }
                 self.session.update(cx, |session, cx| session.set_grants(grants, cx));
-                self.save_active(cx);
+                let _ = self.save_active(cx);
                 self.publish_remote_state(cx);
                 Ok(Value::Null)
             }
@@ -1146,7 +1279,7 @@ impl Haloeth {
                 let mut grants = self.session.read(cx).grants().to_vec();
                 grants.retain(|grant| grant.path != target);
                 self.session.update(cx, |session, cx| session.set_grants(grants, cx));
-                self.save_active(cx);
+                let _ = self.save_active(cx);
                 self.publish_remote_state(cx);
                 Ok(Value::Null)
             }
@@ -1253,7 +1386,11 @@ impl Haloeth {
                 })
                 .collect(),
             approval_mode: crate::remote::mode_dto(config.approval.mode),
-            usage: crate::remote::usage_dto(session.usage(), session.usage_by_model()),
+            usage: crate::remote::usage_dto_with_context(
+                session.usage(),
+                session.usage_by_model(),
+                session.remote_context(),
+            ),
         }
     }
 
@@ -1314,6 +1451,7 @@ impl Haloeth {
     /// 连接时的实时快照；`entries` 不含打开中的流式消息。
     fn remote_snapshot(&self, cx: &App) -> SnapshotDto {
         let (entries, streaming) = self.conversation.read(cx).remote_snapshot(cx);
+        let session = self.session.read(cx);
         SnapshotDto {
             session_id: self.active.id.clone(),
             entries: entries.iter().map(crate::remote::entry_dto).collect(),
@@ -1321,6 +1459,7 @@ impl Haloeth {
                 role: crate::remote::role_dto(role),
                 text,
             }),
+            context: session.remote_context(),
             watermark: self.remote.watermark(),
         }
     }
@@ -1332,6 +1471,7 @@ impl Haloeth {
             session_id: snapshot.session_id,
             entries: snapshot.entries,
             streaming: snapshot.streaming,
+            context: snapshot.context,
         }));
     }
 
@@ -1396,18 +1536,61 @@ impl Haloeth {
             })
     }
 
+    fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.save_active(cx) {
+            Ok(()) => window.defer(cx, |_, cx| cx.quit()),
+            Err(error) => {
+                window.activate_window();
+                let haloeth = cx.weak_entity();
+                window.open_alert_dialog(cx, move |alert, _, cx| {
+                    let retry = haloeth.clone();
+                    alert.border_2().title("会话未保存").description(error.clone()).footer(
+                        DialogFooter::new()
+                            .child(
+                                ui::cancel_button("exit-cancel", "继续使用", cx)
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("exit-discard")
+                                    .danger()
+                                    .label("放弃未保存修改并退出")
+                                    .on_click(|_, window, cx| window.defer(cx, |_, cx| cx.quit())),
+                            )
+                            .child(
+                                Button::new("exit-retry").primary().label("重试并退出").on_click(
+                                    move |_, window, cx| {
+                                        let retry = retry.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            window.close_dialog(cx);
+                                            let _ = retry.update(cx, |this, cx| {
+                                                this.request_exit(window, cx)
+                                            });
+                                        });
+                                    },
+                                ),
+                            ),
+                    )
+                });
+            }
+        }
+    }
+
     /// 标题栏
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let background = self.session.read(cx).config().ui.run_in_background;
+        let haloeth = cx.weak_entity();
         TitleBar::new()
             .border_b_2()
-            .on_close_window(move |_, window, _| {
-                if background {
-                    // 后台运行：只最小化窗口，托盘仍在。
-                    window.minimize_window();
-                } else {
-                    window.remove_window();
-                }
+            .on_close_window(move |_, window, cx| {
+                let haloeth = haloeth.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = haloeth.update(cx, |this, cx| {
+                        if this.session.read(cx).config().ui.run_in_background {
+                            window.minimize_window();
+                        } else {
+                            this.request_exit(window, cx);
+                        }
+                    });
+                });
             })
             .child(
                 h_flex()
@@ -1783,12 +1966,126 @@ impl Haloeth {
             )
     }
 
-    /// 底部状态栏：运行状态、用量、消息数与发送动作。
+    fn render_storage_notices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let config_warning = self
+            .session
+            .read(cx)
+            .config()
+            .load_error()
+            .map(|error| format!("{error}。配置写入已暂停。"));
+        v_flex()
+            .when_some(config_warning, |this, warning| {
+                this.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            status_item("config-load-warning", warning)
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs(),
+                        )
+                        .child(
+                            Button::new("config-recovery")
+                                .outline()
+                                .border_2()
+                                .xsmall()
+                                .label("偏好设置")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_preferences(PrefSection::General, window, cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.save_error.clone(), |this, error| {
+                this.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            status_item(
+                                "session-save-error",
+                                format!("{error}。修改仍在当前会话中。"),
+                            )
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs(),
+                        )
+                        .child(
+                            Button::new("session-save-retry")
+                                .outline()
+                                .border_2()
+                                .xsmall()
+                                .label("重试保存")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.save_active(cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.switch_error.clone(), |this, error| {
+                this.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            status_item("session-switch-error", error).flex_1().min_w_0().text_xs(),
+                        )
+                        .child(
+                            Button::new("session-switch-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .label("关闭提示")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.switch_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+    }
+
+    /// 底部状态栏：运行状态、上下文、用量、消息数与发送动作。
     fn render_bottom_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.session.read(cx).status();
         let message_count = self.conversation.read(cx).message_count();
         let total_tokens = self.session.read(cx).usage().total();
         let usage_by_model = self.session.read(cx).usage_by_model().clone();
+        let context = {
+            let session = self.session.read(cx);
+            let compact = session.compact_state();
+            let busy = compact == CompactState::Running;
+            ContextStatus {
+                estimated_input: session.context_estimate(),
+                context_window: session.context_window(),
+                latest: session.latest_usage(),
+                compact: CompactStatus {
+                    available: session.selection().is_some() && !status.is_busy(),
+                    busy,
+                    label: if busy {
+                        compact.label().to_owned()
+                    } else {
+                        "摘要".to_owned()
+                    },
+                    has_summary: session.has_summary(),
+                },
+            }
+        };
+        let host = cx.weak_entity();
+        let handler: ContextActionHandler = Rc::new(move |action, window, cx| {
+            let _ = host.update(cx, |this, cx| this.handle_context_action(action, window, cx));
+        });
+        let context_status = (context.estimated_input.is_some()
+            || context.context_window.is_some()
+            || context.latest.is_some()
+            || context.compact.is_visible())
+        .then(|| render_context_status(&context, handler, cx));
 
         StatusBar::new()
             .border_t_2()
@@ -1798,6 +2095,7 @@ impl Haloeth {
                 status_tone(status),
                 cx,
             ))
+            .when_some(context_status, |this, element| this.child(element))
             .when(total_tokens > 0, |this| {
                 this.right(status_item_with_tooltip(
                     "token-usage",
@@ -1807,6 +2105,42 @@ impl Haloeth {
             })
             .right(status_item("message-count", format!("{message_count} 条消息")))
             .right(self.render_submit_action(status, cx))
+    }
+
+    /// 分发底栏的摘要动作。
+    fn handle_context_action(
+        &mut self,
+        action: ContextAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ContextAction::View => {
+                let Some(summary) = self.session.read(cx).summary().cloned() else {
+                    return;
+                };
+                let text = format!(
+                    "覆盖 {} 步 · 模型 {}\n\n{}",
+                    summary.covered_steps, summary.model, summary.text
+                );
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    alert.title("上下文摘要").description(text.clone())
+                });
+            }
+            ContextAction::Compact => {
+                self.session.update(cx, |session, cx| {
+                    session.compact_context(false, cx);
+                });
+            }
+            ContextAction::Regenerate => {
+                self.session.update(cx, |session, cx| {
+                    session.compact_context(true, cx);
+                });
+            }
+            ContextAction::Stop => {
+                self.session.update(cx, Session::cancel);
+            }
+        }
     }
 
     /// 语音识别与播报按钮。
@@ -2089,7 +2423,7 @@ fn status_item_with_tooltip(
         .child(label)
 }
 
-fn status_item(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
+fn status_item(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement + Styled {
     let label: SharedString = text.into();
 
     div().id(id).role(Role::Status).test_support().aria_label(label.clone()).child(label)
@@ -2120,6 +2454,7 @@ impl Render for Haloeth {
             .on_action(cx.listener(Self::show_preferences))
             .on_action(cx.listener(Self::show_about))
             .child(self.render_title_bar(cx))
+            .child(self.render_storage_notices(cx))
             .child(self.conversation.clone())
             .child(self.render_toolbar(cx))
             .child(self.composer.clone())
@@ -2133,9 +2468,7 @@ pub(crate) fn run() {
     application().with_assets(AllAssets).run(|cx| {
         init(cx);
 
-        cx.on_action(|_: &Quit, cx| cx.quit());
-
-        open_window(
+        let (main, haloeth) = open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -2153,5 +2486,15 @@ pub(crate) fn run() {
             |window, cx| cx.new(|cx| Haloeth::new(window, cx)),
         )
         .expect("Failed to open window");
+        let haloeth = haloeth.downgrade();
+        cx.on_action(move |_: &Quit, cx| {
+            let haloeth = haloeth.clone();
+            // 菜单动作可能在主窗口的事件分发中触发，先释放当前窗口借用。
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, window, cx| {
+                    let _ = haloeth.update(cx, |this, cx| this.request_exit(window, cx));
+                });
+            });
+        });
     });
 }

@@ -14,8 +14,8 @@ use agent::tool::{Access, ToolEffect};
 use agent::{Activity as AgentActivity, Event};
 use remote::proto::dto::{
     AccessDto, ActivityRecordDto, ActivityStatusDto, ApprovalDecisionDto, ApprovalModeDto,
-    ChatRoleDto, ImageItemDto, RiskLevelDto, SessionStatusDto, TranscriptEntryDto, UsageDto,
-    UsagePairDto,
+    ChatRoleDto, CompactStateDto, ContextDto, ImageItemDto, RiskLevelDto, SessionStatusDto,
+    TranscriptEntryDto, UsageDto, UsagePairDto,
 };
 use remote::proto::notify::{
     ApprovalRequested, ApprovalResolved, ImagesAppended, MessageCompleted, MessageDelta,
@@ -74,9 +74,14 @@ impl RemoteTap {
         }));
     }
 
-    /// 发布用量。
-    pub(crate) fn usage(&self, total: TokenUsage, by_model: &BTreeMap<String, TokenUsage>) {
-        self.publish(Notification::UsageChanged(usage_changed(total, by_model)));
+    /// 发布用量与当前会话上下文；估算值不得并入 `total` / `by_model`。
+    pub(crate) fn usage_with_context(
+        &self,
+        total: TokenUsage,
+        by_model: &BTreeMap<String, TokenUsage>,
+        context: Option<ContextDto>,
+    ) {
+        self.publish(Notification::UsageChanged(usage_changed(total, by_model, context)));
     }
 }
 
@@ -506,6 +511,8 @@ pub(crate) fn project_event(tap: &RemoteTap, event: &Event, step_text: Option<St
                 ..
             } => {}
         },
+        // 用量与预算由 `RemoteTap::usage_with_context` 单独发布。
+        Event::Usage(_) | Event::Budget(_) => {}
     }
 }
 
@@ -627,23 +634,47 @@ pub(crate) fn entry_dto(entry: &TranscriptEntry) -> TranscriptEntryDto {
     }
 }
 
-/// 用量映射。
-pub(crate) fn usage_dto(total: TokenUsage, by_model: &BTreeMap<String, TokenUsage>) -> UsageDto {
+/// 构造带当前会话上下文的用量；`total` 与 `by_model` 仍是累计实耗。
+pub(crate) fn usage_dto_with_context(
+    total: TokenUsage,
+    by_model: &BTreeMap<String, TokenUsage>,
+    context: Option<ContextDto>,
+) -> UsageDto {
     UsageDto {
         total: usage_pair(total),
         by_model: by_model
             .iter()
             .map(|(model, usage)| (model.clone(), usage_pair(*usage)))
             .collect(),
+        context,
     }
 }
 
-/// 用量通知体。
-fn usage_changed(total: TokenUsage, by_model: &BTreeMap<String, TokenUsage>) -> UsageChanged {
-    let usage = usage_dto(total, by_model);
+/// 构造当前会话的上下文投影；未知数值保持为 `None`，序列化时省略。
+pub(crate) fn context_dto(
+    session_id: impl Into<String>,
+    estimated_input: Option<u32>,
+    context_window: Option<u32>,
+    compact: Option<CompactStateDto>,
+) -> ContextDto {
+    ContextDto {
+        session_id: session_id.into(),
+        estimated_input,
+        context_window,
+        compact,
+    }
+}
+
+fn usage_changed(
+    total: TokenUsage,
+    by_model: &BTreeMap<String, TokenUsage>,
+    context: Option<ContextDto>,
+) -> UsageChanged {
+    let usage = usage_dto_with_context(total, by_model, context);
     UsageChanged {
         total: usage.total,
         by_model: usage.by_model,
+        context: usage.context,
     }
 }
 
@@ -758,6 +789,24 @@ fn certificate_hosts() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_projection_skips_unknown_values_and_keeps_totals_separate() {
+        let context = context_dto("s1", Some(9000), None, Some(CompactStateDto::Running));
+        let usage =
+            usage_dto_with_context(TokenUsage::new(10, 20), &BTreeMap::new(), Some(context));
+        let value = serde_json::to_value(&usage).expect("序列化");
+        assert_eq!(value["total"], serde_json::json!({ "input": 10, "output": 20 }));
+        assert_eq!(
+            value["context"],
+            serde_json::json!({
+                "session_id": "s1",
+                "estimated_input": 9000,
+                "compact": "running",
+            })
+        );
+        assert!(value["context"].get("context_window").is_none(), "未知窗口必须省略");
+    }
 
     #[test]
     fn replay_covers_recent_history_and_falls_back_on_gaps() {
