@@ -140,7 +140,7 @@ Composer 提交 → Conversation 写用户消息 → Session::submit
 
 ### 存储边界
 
-- `agent::runtime::persist::ContextSnapshot` 只含步骤；系统提示每次重建。
+- `agent::runtime::persist::ContextSnapshot` 含步骤与可选的摘要缓存（派生数据，损坏时只丢弃缓存）；系统提示每次重建。
 - 系统提示包含 `## File permissions` 段落：会话授权的目录随每次运行传入（`Agent::with_workspace`）。没有授权时告诉模型「没有固定工作区，按用户需求判断，写入前询问」；有授权时说明这些目录优先可用，但以用户要求为准。
 - `src/session_store.rs` 负责 `SessionFile` 的原子读写；`Conversation` 负责显示记录的导出与恢复。列表能同时返回有效会话和读取错误，未知版本不回写。会话与嵌套 `ContextSnapshot` 当前均为 v1：加载时同时校验外层与上下文版本，保存前复核内存中的版本，并在替换磁盘前重读目标文件，避免旧内存覆盖更高版本；未知版本只报读取错误，不迁移、不改名、不写回。摘要缓存等派生数据可重建，损坏时只丢弃缓存。
 - `src/config.rs` 原子替换 TOML；只有配置文件缺失才使用环境或默认配置。读取或解析失败时保留原件并禁止保存，修复或移走已备份的原件后重新加载。
