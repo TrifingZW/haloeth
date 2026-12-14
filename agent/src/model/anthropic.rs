@@ -1,7 +1,7 @@
 //! **Anthropic Messages** 协议后端。
 //!
 //! 与 **`OpenAI` Chat** 的差异集中在三处，本模块各自处理：
-//! - 请求体：`system` 在顶层，`tools[].input_schema`，`tool_choice` 用 `auto` / `any` / `none`；
+//! - 请求体：`system` 在顶层，`tools[].input_schema`，`tool_choice` 用 `auto` / `any`，禁用工具时省略；
 //! - 消息投影：user / assistant 交替，工具结果放进 user 的 `tool_result` 内容块；
 //! - 流式事件：`message_start` / `content_block_*` / `message_delta` / `message_stop`。
 //!
@@ -18,7 +18,7 @@ use crate::message::{
     retain_modalities,
 };
 use crate::metrics::TokenUsage;
-use crate::model::{GenerateRequest, Model, ToolChoice};
+use crate::model::{GenerateRequest, Model, ModelLimits, Protocol, ToolChoice, budget};
 use crate::text::truncate;
 
 /// 服务端错误正文保留的最大长度。
@@ -57,12 +57,8 @@ impl AnthropicModel {
         format!("{}/messages", self.options.base_url.trim_end_matches('/'))
     }
 
-    /// 构造请求体。
+    /// 构造生成与预算估算共用的请求体。
     fn request_body(&self, request: &GenerateRequest) -> Result<Value, ModelError> {
-        let encode = |error: serde_json::Error| ModelError::Encode {
-            reason: error.to_string(),
-        };
-
         let messages = retain_modalities(&request.messages, &self.options.input_modalities);
         let (system, messages) = project_messages(&messages);
 
@@ -78,7 +74,7 @@ impl AnthropicModel {
         }
         body.insert("messages".into(), Value::Array(messages));
 
-        if !request.tools.is_empty() {
+        if !request.tools.is_empty() && request.tool_choice != ToolChoice::None {
             let tools: Vec<Value> = request
                 .tools
                 .iter()
@@ -92,13 +88,10 @@ impl AnthropicModel {
                 .collect();
             body.insert("tools".into(), Value::Array(tools));
 
-            let choice = match request.tool_choice {
-                ToolChoice::None => Some(json!({ "type": "none" })),
-                _ => match self.options.tool_choice {
-                    ToolChoicePolicy::Auto => Some(json!({ "type": "auto" })),
-                    ToolChoicePolicy::Required => Some(json!({ "type": "any" })),
-                    ToolChoicePolicy::Omit => None,
-                },
+            let choice = match self.options.tool_choice {
+                ToolChoicePolicy::Auto => Some(json!({ "type": "auto" })),
+                ToolChoicePolicy::Required => Some(json!({ "type": "any" })),
+                ToolChoicePolicy::Omit => None,
             };
             if let Some(choice) = choice {
                 body.insert("tool_choice".into(), choice);
@@ -108,10 +101,7 @@ impl AnthropicModel {
         if self.options.send_stop_sequences && !request.stop_sequences.is_empty() {
             body.insert("stop_sequences".into(), json!(request.stop_sequences));
         }
-        for (key, value) in &self.options.extras {
-            body.insert(key.clone(), value.clone());
-        }
-        serde_json::to_value(Value::Object(body)).map_err(encode)
+        self.options.finish_body(body, request.tool_choice, Protocol::AnthropicMessages)
     }
 }
 
@@ -119,6 +109,14 @@ impl AnthropicModel {
 impl Model for AnthropicModel {
     fn model_id(&self) -> &str {
         &self.options.model_id
+    }
+
+    fn limits(&self) -> ModelLimits {
+        self.options.limits
+    }
+
+    fn budget(&self, request: &GenerateRequest) -> Result<budget::RequestBudget, ModelError> {
+        Ok(budget::from_body(&self.request_body(request)?, self.limits()))
     }
 
     async fn generate(
@@ -503,6 +501,68 @@ mod tests {
 
     fn model() -> AnthropicModel {
         AnthropicModel::new(options())
+    }
+
+    #[test]
+    fn max_tokens_respects_default_provider_extras_and_model_cap() {
+        let request = GenerateRequest::new(vec![Message::user("hi")]);
+        let defaults = HttpModelOptions::new("m", "").protocol(Protocol::AnthropicMessages);
+        let limits = ModelLimits {
+            context_window: std::num::NonZeroU32::new(8192),
+            max_output_tokens: std::num::NonZeroU32::new(1024),
+        };
+        for (settings, expected) in [
+            (defaults.clone(), 4096),
+            (defaults.clone().limits(limits), 1024),
+            (
+                defaults.limits(ModelLimits {
+                    max_output_tokens: limits.context_window,
+                    ..limits
+                }),
+                4096,
+            ),
+            (options().limits(limits), 512),
+            (options().max_tokens(2048).limits(limits), 1024),
+            (options().extra("max_tokens", json!(8192)), 8192),
+            (options().limits(limits).extra("max_tokens", json!(8192)), 1024),
+            (options().limits(limits).extra("max_tokens", json!(64)), 64),
+        ] {
+            let model = AnthropicModel::new(settings);
+            let body = model.request_body(&request).unwrap();
+            assert_eq!(body["max_tokens"], expected);
+            assert!(body.get("max_completion_tokens").is_none());
+        }
+    }
+
+    #[test]
+    fn no_tool_request_ignores_tool_extras_but_keeps_other_parameters() {
+        let model = AnthropicModel::new(
+            options()
+                .extra("tools", json!([{"name": "echo"}]))
+                .extra("tool_choice", json!({ "type": "any" }))
+                .extra("mcp_servers", json!([{}]))
+                .extra("temperature", json!(0.2)),
+        );
+        let request = GenerateRequest::new(vec![Message::user("Review this request.")])
+            .tool_choice(ToolChoice::None);
+        let body = model.request_body(&request).unwrap();
+        for key in ["tools", "tool_choice", "mcp_servers"] {
+            assert!(body.get(key).is_none());
+        }
+        assert_eq!(body["temperature"], json!(0.2));
+    }
+
+    #[test]
+    fn budget_and_generation_reject_the_same_invalid_limits() {
+        let limits = ModelLimits {
+            context_window: std::num::NonZeroU32::new(256),
+            max_output_tokens: std::num::NonZeroU32::new(512),
+        };
+        let model = AnthropicModel::new(options().limits(limits));
+        let request = GenerateRequest::new(vec![Message::user("hi")]);
+        assert_eq!(model.limits(), limits);
+        assert!(matches!(model.request_body(&request), Err(ModelError::Encode { .. })));
+        assert!(matches!(model.budget(&request), Err(ModelError::Encode { .. })));
     }
 
     #[test]

@@ -1,4 +1,13 @@
-//! 运行指标类型：**Token** 用量与计时。
+//! 运行指标：提供商实报的 **Token** 用量与计时。
+//!
+//! 每轮新建一个 [`RunMeter`]，主模型、审核模型、摘要模型和媒体工具共享它。
+//! 会话用 [`UsageLedger`] 消费实报；持久化只需保留累计值，不从上下文重算。
+
+mod ledger;
+mod meter;
+
+pub use ledger::UsageLedger;
+pub use meter::{RunMeter, UsageRecord};
 
 use std::ops::Add;
 use std::time::{Duration, Instant};
@@ -23,9 +32,9 @@ impl TokenUsage {
         }
     }
 
-    /// 合计 **Token** 数。
+    /// 合计 **Token** 数，超过表示范围时取 [`u32::MAX`]。
     pub fn total(self) -> u32 {
-        self.input_tokens + self.output_tokens
+        self.input_tokens.saturating_add(self.output_tokens)
     }
 
     /// 逐字段相减，避免下溢。
@@ -41,8 +50,12 @@ impl TokenUsage {
 impl Add for TokenUsage {
     type Output = Self;
 
+    /// 长会话按输入、输出分别饱和累加，某一方向到顶不影响另一方向。
     fn add(self, other: Self) -> Self {
-        Self::new(self.input_tokens + other.input_tokens, self.output_tokens + other.output_tokens)
+        Self::new(
+            self.input_tokens.saturating_add(other.input_tokens),
+            self.output_tokens.saturating_add(other.output_tokens),
+        )
     }
 }
 

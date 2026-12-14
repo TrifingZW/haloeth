@@ -10,15 +10,80 @@
 //! 会话可以用 `Box<dyn Model>` 持有生产模型，在测试中换成脚本模型。
 
 pub mod anthropic;
+pub mod budget;
 pub mod openai;
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::error::ModelError;
 use crate::message::{Message, StreamDelta};
 use crate::tool::wire::WireTool;
+
+/// 模型的 Token 限制；两项可独立配置，缺省表示未知。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelLimits {
+    /// 输入与输出共用的上下文窗口。
+    pub context_window: Option<NonZeroU32>,
+    /// 单次生成允许的最大输出量。
+    pub max_output_tokens: Option<NonZeroU32>,
+}
+
+impl ModelLimits {
+    /// 两项限制是否均未知。
+    pub fn is_unknown(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// 检查两项限制之间的关系。
+    ///
+    /// # Errors
+    ///
+    /// 最大输出量大于已知上下文窗口时返回错误。
+    pub fn validate(self) -> Result<(), &'static str> {
+        if let (Some(window), Some(output)) = (self.context_window, self.max_output_tokens)
+            && output > window
+        {
+            return Err("最大输出 Token 数不能超过上下文窗口");
+        }
+        Ok(())
+    }
+}
+
+// 读写均检查字段关系，防止直接构造的无效限制写回后导致下次启动无法加载配置。
+#[derive(Serialize, Deserialize)]
+struct StoredLimits {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<NonZeroU32>,
+}
+
+impl Serialize for ModelLimits {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate().map_err(serde::ser::Error::custom)?;
+        StoredLimits {
+            context_window: self.context_window,
+            max_output_tokens: self.max_output_tokens,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelLimits {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let fields = StoredLimits::deserialize(deserializer)?;
+        let limits = Self {
+            context_window: fields.context_window,
+            max_output_tokens: fields.max_output_tokens,
+        };
+        limits.validate().map_err(serde::de::Error::custom)?;
+        Ok(limits)
+    }
+}
 
 /// 模型支持的输入 / 输出模态。
 #[derive(
@@ -167,6 +232,20 @@ pub trait Model: Send + Sync {
     /// 返回模型标识。
     fn model_id(&self) -> &str;
 
+    /// 返回当前模型的限制；默认两项均未知。
+    fn limits(&self) -> ModelLimits {
+        ModelLimits::default()
+    }
+
+    /// 估算本次请求的预算；协议后端按最终请求体估算，不发起网络请求。
+    ///
+    /// # Errors
+    ///
+    /// 后端无法构造请求体时返回与生成时相同的错误。
+    fn budget(&self, request: &GenerateRequest) -> Result<budget::RequestBudget, ModelError> {
+        Ok(budget::estimate(request, self.limits()))
+    }
+
     /// 生成回复；`on_delta` 在增量到达时被调用。
     async fn generate(
         &self,
@@ -179,6 +258,14 @@ pub trait Model: Send + Sync {
 impl Model for Box<dyn Model> {
     fn model_id(&self) -> &str {
         self.as_ref().model_id()
+    }
+
+    fn limits(&self) -> ModelLimits {
+        self.as_ref().limits()
+    }
+
+    fn budget(&self, request: &GenerateRequest) -> Result<budget::RequestBudget, ModelError> {
+        self.as_ref().budget(request)
     }
 
     async fn generate(
@@ -219,10 +306,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn limits_allow_partial_knowledge_and_reject_invalid_ranges() {
+        for (window, output) in [(None, None), (Some(8), None), (None, Some(8)), (Some(8), Some(8))]
+        {
+            let limits = ModelLimits {
+                context_window: window.and_then(NonZeroU32::new),
+                max_output_tokens: output.and_then(NonZeroU32::new),
+            };
+            let value = serde_json::to_value(limits).expect("有效限制");
+            assert_eq!(serde_json::from_value::<ModelLimits>(value).expect("读取限制"), limits);
+        }
+        for value in [
+            serde_json::json!({ "context_window": 0 }),
+            serde_json::json!({ "max_output_tokens": 0 }),
+            serde_json::json!({ "context_window": 8, "max_output_tokens": 9 }),
+        ] {
+            assert!(serde_json::from_value::<ModelLimits>(value).is_err());
+        }
+        let invalid = ModelLimits {
+            context_window: NonZeroU32::new(8),
+            max_output_tokens: NonZeroU32::new(9),
+        };
+        assert!(serde_json::to_value(invalid).is_err());
+    }
+
     #[tokio::test]
     async fn boxed_models_dispatch_through_the_trait_object() {
         let model: Box<dyn Model> = Box::new(Echo);
         assert_eq!(model.model_id(), "echo");
+        assert!(model.limits().is_unknown());
+        assert!(model.budget(&GenerateRequest::new(vec![Message::user("hi")])).is_ok());
 
         let mut streamed = String::new();
         let mut sink = |delta: StreamDelta| {

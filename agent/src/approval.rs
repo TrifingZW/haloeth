@@ -251,6 +251,20 @@ pub trait ApprovalGate: Send + Sync {
     /// 决定一次调用是否执行。
     async fn decide(&self, spec: &ToolSpec, call: &ToolCall) -> ApprovalDecision;
 
+    /// 等待本轮的审核决定；已有的自定义审核门无需改变接口。
+    async fn decide_cancellable(
+        &self,
+        spec: &ToolSpec,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> ApprovalDecision {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => ApprovalDecision::Deny,
+            decision = self.decide(spec, call) => decision,
+        }
+    }
+
     /// 运行结束：释放事件发送端，让消费侧可以据此判断事件流已结束。
     fn close(&self) {}
 
@@ -307,6 +321,7 @@ impl ApprovalHandle {
     /// 请求取消：令牌触发，挂起审批由等待方解析为拒绝。
     pub fn cancel(&self) {
         self.inner.cancelled.cancel();
+        self.deny_all();
     }
 
     /// 登记一个待决审批，返回接收端。
@@ -320,8 +335,8 @@ impl ApprovalHandle {
     pub fn resolve(&self, id: &str, decision: ApprovalDecision) -> bool {
         let waiter = lock(&self.inner.waiters).remove(id);
         match waiter {
-            Some(sender) => sender.send(decision).is_ok(),
-            None => false,
+            Some(sender) if !self.is_cancelled() => sender.send(decision).is_ok(),
+            _ => false,
         }
     }
 
@@ -411,59 +426,101 @@ impl PolicyGate {
         decision
     }
 
+    /// 兼容独立使用的审批句柄和运行时传入的令牌；桌面端二者是同一个令牌。
+    async fn wait_for_review<F: Future>(
+        &self,
+        cancel: &CancellationToken,
+        wait: F,
+    ) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            () = self.handle.inner.cancelled.cancelled() => None,
+            result = wait => (!cancel.is_cancelled() && !self.handle.is_cancelled()).then_some(result),
+        }
+    }
+
     /// 请求人工审批，等待回传或取消。
-    async fn ask_human(&self, spec: &ToolSpec, call: &ToolCall, reason: &str) -> ApprovalDecision {
+    async fn ask_human(
+        &self,
+        spec: &ToolSpec,
+        call: &ToolCall,
+        reason: &str,
+        cancel: &CancellationToken,
+    ) -> ApprovalDecision {
         let request = build_request(spec, call, true);
-        let waiter = self.handle.register(&request.id);
-        self.emit(Activity::ApprovalRequested(request.clone()));
-        let token = self.handle.token();
-        let decision = tokio::select! {
-            answer = waiter => answer.unwrap_or(ApprovalDecision::Deny),
-            () = token.cancelled() => ApprovalDecision::Deny,
-        };
-        self.finish(&request.id, decision, reason)
+        let id = request.id.clone();
+        let waiter = self.handle.register(&id);
+        self.emit(Activity::ApprovalRequested(request));
+        let answer = self.wait_for_review(cancel, waiter).await;
+        // 运行令牌可以独立于句柄触发，此时没有 resolve 来取走发送端。
+        lock(&self.handle.inner.waiters).remove(&id);
+        match answer {
+            Some(answer) => self.finish(&id, answer.unwrap_or(ApprovalDecision::Deny), reason),
+            None => self.finish(&id, ApprovalDecision::Deny, "已取消审核"),
+        }
     }
 
     /// 请求审核模型；任何失败都按拒绝处理。
     ///
     /// 没有配置审核模型时退回人工审批：静默拒绝会让「模型自动」模式下
     /// 所有需要判断的调用直接失败，而用户根本看不到原因。
-    async fn ask_model(&self, spec: &ToolSpec, call: &ToolCall) -> ApprovalDecision {
-        let request = build_request(spec, call, false);
+    async fn ask_model(
+        &self,
+        spec: &ToolSpec,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> ApprovalDecision {
         let reviewer = {
             let guard = lock(&self.reviewer);
             guard.clone()
         };
         let Some(model) = reviewer else {
-            return self.ask_human(spec, call, "no reviewer model configured").await;
+            return self.ask_human(spec, call, "no reviewer model configured", cancel).await;
         };
 
+        let request = build_request(spec, call, false);
         let context = lock(&self.context).clone();
         let messages = reviewer_prompt(&request, &context);
+        let id = request.id.clone();
+        self.emit(Activity::ApprovalRequested(request));
 
         let request_model = GenerateRequest::new(messages).tool_choice(ToolChoice::None);
+        // 审核模型有独立的上下文窗口；超窗时明确拒绝，不让请求静默失败。
+        match model.budget(&request_model) {
+            Ok(budget) if budget.fits() => {}
+            Ok(_) => {
+                return self.finish(
+                    &id,
+                    ApprovalDecision::Deny,
+                    "reviewer context exceeds its window",
+                );
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                return self.finish(&id, ApprovalDecision::Deny, &reason);
+            }
+        }
         let mut sink = |_delta: crate::message::StreamDelta| {};
-        let outcome =
-            tokio::time::timeout(self.reviewer_timeout, model.generate(request_model, &mut sink))
-                .await;
+        let review =
+            tokio::time::timeout(self.reviewer_timeout, model.generate(request_model, &mut sink));
+        let Some(outcome) = self.wait_for_review(cancel, review).await else {
+            return self.finish(&id, ApprovalDecision::Deny, "已取消审核");
+        };
 
         match outcome {
             Ok(Ok(message)) => {
                 let text = message_text(&message);
                 match parse_review(&text) {
-                    Some(decision) => self.finish(&request.id, decision, &text),
-                    None => self.finish(
-                        &request.id,
-                        ApprovalDecision::Deny,
-                        "unreadable reviewer reply",
-                    ),
+                    Some(decision) => self.finish(&id, decision, &text),
+                    None => self.finish(&id, ApprovalDecision::Deny, "unreadable reviewer reply"),
                 }
             }
             Ok(Err(error)) => {
                 let reason = error.to_string();
-                self.finish(&request.id, ApprovalDecision::Deny, &reason)
+                self.finish(&id, ApprovalDecision::Deny, &reason)
             }
-            Err(_) => self.finish(&request.id, ApprovalDecision::Deny, "reviewer timed out"),
+            Err(_) => self.finish(&id, ApprovalDecision::Deny, "reviewer timed out"),
         }
     }
 }
@@ -471,6 +528,18 @@ impl PolicyGate {
 #[async_trait]
 impl ApprovalGate for PolicyGate {
     async fn decide(&self, spec: &ToolSpec, call: &ToolCall) -> ApprovalDecision {
+        self.decide_cancellable(spec, call, &self.handle.token()).await
+    }
+
+    async fn decide_cancellable(
+        &self,
+        spec: &ToolSpec,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> ApprovalDecision {
+        if cancel.is_cancelled() || self.handle.is_cancelled() {
+            return ApprovalDecision::Deny;
+        }
         let (mode, verdict) = {
             let policy = lock(&self.policy);
             (policy.mode, evaluate(&policy, spec, &call.arguments))
@@ -478,7 +547,7 @@ impl ApprovalGate for PolicyGate {
 
         match mode {
             ApprovalMode::Off => ApprovalDecision::AllowOnce,
-            ApprovalMode::Manual => self.ask_human(spec, call, "manual approval").await,
+            ApprovalMode::Manual => self.ask_human(spec, call, "manual approval", cancel).await,
             ApprovalMode::Rules => match verdict.escalation {
                 Escalation::Allow => {
                     let id = new_id();
@@ -488,7 +557,7 @@ impl ApprovalGate for PolicyGate {
                     let id = new_id();
                     self.finish(&id, ApprovalDecision::Deny, &verdict.reason)
                 }
-                Escalation::Ask => self.ask_human(spec, call, &verdict.reason).await,
+                Escalation::Ask => self.ask_human(spec, call, &verdict.reason, cancel).await,
             },
             ApprovalMode::Model => match verdict.escalation {
                 Escalation::Allow => {
@@ -499,7 +568,7 @@ impl ApprovalGate for PolicyGate {
                     let id = new_id();
                     self.finish(&id, ApprovalDecision::Deny, &verdict.reason)
                 }
-                Escalation::Ask => self.ask_model(spec, call).await,
+                Escalation::Ask => self.ask_model(spec, call, cancel).await,
             },
         }
     }
@@ -509,9 +578,7 @@ impl ApprovalGate for PolicyGate {
     }
 
     fn set_context(&self, messages: Vec<crate::message::Message>) {
-        if let Ok(mut context) = self.context.lock() {
-            *context = messages;
-        }
+        *lock(&self.context) = messages;
     }
 }
 
@@ -973,7 +1040,7 @@ fn reviewer_prompt(
     let mut user = String::new();
     if !context.is_empty() {
         user.push_str("<conversation>\n");
-        for message in context.iter().rev().take(12).rev() {
+        for message in context.iter().rev().take(16).rev() {
             let text = message_text(message);
             if text.trim().is_empty() {
                 continue;
@@ -1260,27 +1327,69 @@ mod tests {
         assert_eq!(decision, ApprovalDecision::AllowAlways);
     }
 
+    struct PendingReviewer;
+
+    #[async_trait]
+    impl Model for PendingReviewer {
+        fn model_id(&self) -> &'static str {
+            "pending-reviewer"
+        }
+
+        async fn generate(
+            &self,
+            _: GenerateRequest,
+            _: &mut (dyn FnMut(StreamDelta) + Send),
+        ) -> Result<Message, ModelError> {
+            std::future::pending().await
+        }
+    }
+
     #[tokio::test]
-    async fn cancellation_denies_pending_approvals() {
-        let handle = ApprovalHandle::new();
-        let (sender, _receiver) = mpsc::unbounded_channel();
-        let gate = PolicyGate::new(policy(ApprovalMode::Manual), handle.clone(), Some(sender));
-        let spec = shell_tool();
-        let call = ToolCall {
-            id: "call_1".into(),
-            name: "shell".into(),
-            arguments: serde_json::json!({ "command": "ls" }),
-        };
+    async fn run_token_closes_each_outstanding_review_exactly_once() {
+        use std::task::{Context, Poll, Waker};
 
-        let deciding = tokio::spawn({
-            let gate = std::sync::Arc::new(gate);
-            async move { gate.decide(&spec, &call).await }
-        });
-        tokio::task::yield_now().await;
-        handle.deny_all();
-        handle.cancel();
-
-        assert_eq!(deciding.await.expect("task should finish"), ApprovalDecision::Deny);
+        for mode in [ApprovalMode::Manual, ApprovalMode::Model] {
+            let handle = ApprovalHandle::new();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let gate = PolicyGate::new(policy(mode), handle.clone(), Some(events))
+                .with_reviewer(Box::new(PendingReviewer));
+            let spec = ToolSpec::new("count", "Counts calls.", InputType::Any);
+            let call = ToolCall {
+                id: "call_count".into(),
+                name: "count".into(),
+                arguments: serde_json::json!({}),
+            };
+            // 内核的兼容 run 入口可能与独立创建的审批句柄使用不同的令牌。
+            let cancel = CancellationToken::new();
+            let mut decision = std::pin::pin!(gate.decide_cancellable(&spec, &call, &cancel));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(decision.as_mut().poll(&mut cx).is_pending());
+            let Event::Activity(Activity::ApprovalRequested(request)) =
+                rx.try_recv().expect("request")
+            else {
+                panic!("expected a request");
+            };
+            assert_eq!(request.manual, mode == ApprovalMode::Manual);
+            if request.manual {
+                // 允许和停止同时就绪时，停止优先，不把 AllowAlways 传播到下一轮。
+                assert!(handle.resolve(&request.id, ApprovalDecision::AllowAlways));
+            }
+            cancel.cancel();
+            assert_eq!(decision.as_mut().poll(&mut cx), Poll::Ready(ApprovalDecision::Deny));
+            let Event::Activity(Activity::ApprovalResolved {
+                id,
+                decision,
+                ..
+            }) = rx.try_recv().expect("resolution")
+            else {
+                panic!("expected a resolution");
+            };
+            assert_eq!((id, decision), (request.id.clone(), ApprovalDecision::Deny));
+            assert!(!handle.resolve(&request.id, ApprovalDecision::AllowOnce));
+            assert!(lock(&handle.inner.waiters).is_empty());
+            gate.close();
+            assert!(rx.recv().await.is_none());
+        }
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::error::ModelError;
 use crate::message::{Message, StreamDelta, ToolCallDelta, assemble, normalize};
 use crate::metrics::TokenUsage;
-use crate::model::{GenerateRequest, Modality, Model, Protocol, ToolChoice};
+use crate::model::{GenerateRequest, Modality, Model, ModelLimits, Protocol, ToolChoice, budget};
 use crate::text::truncate;
 
 /// 服务端错误正文保留的最大长度。
@@ -101,7 +101,7 @@ pub struct HttpModelOptions {
     pub api_key: String,
     /// 接口基地址，`chat/completions` 会追加其后。
     pub base_url: String,
-    /// 附加请求参数，最后合并，可覆盖默认字段。
+    /// 附加请求参数，可覆盖默认字段，但不能解除输出上限或禁用工具的要求。
     pub extras: Map<String, Value>,
     /// 是否发送停止序列。
     pub send_stop_sequences: bool,
@@ -113,8 +113,10 @@ pub struct HttpModelOptions {
     pub protocol: Protocol,
     /// 附加请求头；同名时覆盖默认头。
     pub headers: BTreeMap<String, String>,
-    /// 生成的最大 **Token** 数；`Anthropic` 必填，`OpenAI` 不发送。
+    /// 提供商设置的生成长度；仅用于 `Anthropic` 的 `max_tokens` 默认值。
     pub max_tokens: Option<u32>,
+    /// 当前模型的上下文窗口与输出上限，作用于两个协议的最终请求体。
+    pub limits: ModelLimits,
     /// 模型支持的输入模态；空表示不裁剪。
     pub input_modalities: Vec<Modality>,
     /// `Anthropic` 协议版本头。
@@ -159,6 +161,7 @@ impl HttpModelOptions {
             protocol: Protocol::default(),
             headers: BTreeMap::new(),
             max_tokens: None,
+            limits: ModelLimits::default(),
             input_modalities: Vec::new(),
             anthropic_version: "2023-06-01".to_owned(),
         }
@@ -227,6 +230,13 @@ impl HttpModelOptions {
         self
     }
 
+    /// 设置当前模型的限制。
+    #[must_use]
+    pub fn limits(mut self, limits: ModelLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// 设置模型支持的输入模态。
     #[must_use]
     pub fn input_modalities(mut self, modalities: Vec<Modality>) -> Self {
@@ -239,6 +249,60 @@ impl HttpModelOptions {
     pub fn anthropic_version(mut self, version: impl Into<String>) -> Self {
         self.anthropic_version = version.into();
         self
+    }
+
+    /// 两种协议共用的请求收尾步骤。按构造请求体的实际协议处理，不依赖工厂分派。
+    pub(super) fn finish_body(
+        &self,
+        mut body: Map<String, Value>,
+        choice: ToolChoice,
+        protocol: Protocol,
+    ) -> Result<Value, ModelError> {
+        self.limits.validate().map_err(|reason| ModelError::Encode {
+            reason: reason.to_owned(),
+        })?;
+        for (key, value) in &self.extras {
+            // 摘要和审核显式禁用工具，不能由提供商参数重新启用，包括旧版函数调用。
+            if choice == ToolChoice::None
+                && matches!(
+                    key.as_str(),
+                    "tools"
+                        | "tool_choice"
+                        | "parallel_tool_calls"
+                        | "functions"
+                        | "function_call"
+                        | "mcp_servers"
+                )
+            {
+                continue;
+            }
+            body.insert(key.clone(), value.clone());
+        }
+
+        // 只有窗口时仅约束已指定的输出量，不把整个窗口作为默认输出预留。
+        if let Some(limit) = self.limits.max_output_tokens.or(self.limits.context_window) {
+            let fields: &[&str] = match protocol {
+                Protocol::OpenAiChat => &["max_tokens", "max_completion_tokens"],
+                Protocol::AnthropicMessages => &["max_tokens"],
+            };
+            let mut output_key = self.limits.max_output_tokens.map(|_| "max_tokens");
+            let mut tokens = u64::from(limit.get());
+            // 两个别名同时出现时取更严格的值，只发送新版字段，避免协议冲突。
+            for &field in fields {
+                if let Some(value) = body.remove(field) {
+                    let requested =
+                        value.as_u64().filter(|&n| n > 0).ok_or_else(|| ModelError::Encode {
+                            reason: format!("{field} must be a positive integer"),
+                        })?;
+                    tokens = tokens.min(requested);
+                    output_key = Some(field);
+                }
+            }
+            if let Some(key) = output_key {
+                body.insert(key.into(), Value::from(tokens));
+            }
+        }
+        Ok(Value::Object(body))
     }
 
     /// 自定义头是否已经覆盖了指定名称（忽略大小写）。
@@ -272,6 +336,7 @@ impl fmt::Debug for HttpModelOptions {
             .field("protocol", &self.protocol)
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("max_tokens", &self.max_tokens)
+            .field("limits", &self.limits)
             .field("input_modalities", &self.input_modalities)
             .field("anthropic_version", &self.anthropic_version)
             .finish()
@@ -308,10 +373,7 @@ impl HttpModel {
         format!("{}/chat/completions", self.options.base_url.trim_end_matches('/'))
     }
 
-    /// 构造请求体。
-    ///
-    /// 合并顺序为：默认字段 → 特定字段（停止序列、工具清单与选择策略）→ 附加参数；
-    /// 附加参数优先级最高，对应 smolagents 的模型默认参数覆盖规则。
+    /// 构造生成与预算估算共用的请求体，合并附加参数后再应用模型限制。
     fn request_body(&self, request: &GenerateRequest) -> Result<Value, ModelError> {
         let encode = |error: serde_json::Error| ModelError::Encode {
             reason: error.to_string(),
@@ -331,28 +393,22 @@ impl HttpModel {
         if self.options.stream_usage {
             body.insert("stream_options".into(), json!({ "include_usage": true }));
         }
-        if !request.tools.is_empty() {
+        if !request.tools.is_empty() && request.tool_choice != ToolChoice::None {
             body.insert("tools".into(), serde_json::to_value(&request.tools).map_err(encode)?);
-            if request.tool_choice != ToolChoice::None {
-                // 请求要求必须调用工具时，按后端策略决定实际发送的取值：
-                // 思考型模型只接受 `auto`，另一些模型需要 `required` 才会调用工具。
-                let policy = match self.options.tool_choice {
-                    ToolChoicePolicy::Auto => Some("auto"),
-                    ToolChoicePolicy::Required => Some("required"),
-                    ToolChoicePolicy::Omit => None,
-                };
-                if let Some(policy) = policy {
-                    body.insert("tool_choice".into(), Value::String(policy.to_owned()));
-                }
+            // 思考型模型只接受 `auto`，另一些模型需要 `required` 才会调用工具。
+            let policy = match self.options.tool_choice {
+                ToolChoicePolicy::Auto => Some("auto"),
+                ToolChoicePolicy::Required => Some("required"),
+                ToolChoicePolicy::Omit => None,
+            };
+            if let Some(policy) = policy {
+                body.insert("tool_choice".into(), Value::String(policy.to_owned()));
             }
         }
         if self.options.send_stop_sequences && !request.stop_sequences.is_empty() {
             body.insert("stop".into(), json!(request.stop_sequences));
         }
-        for (key, value) in &self.options.extras {
-            body.insert(key.clone(), value.clone());
-        }
-        Ok(Value::Object(body))
+        self.options.finish_body(body, request.tool_choice, Protocol::OpenAiChat)
     }
 }
 
@@ -360,6 +416,14 @@ impl HttpModel {
 impl Model for HttpModel {
     fn model_id(&self) -> &str {
         &self.options.model_id
+    }
+
+    fn limits(&self) -> ModelLimits {
+        self.options.limits
+    }
+
+    fn budget(&self, request: &GenerateRequest) -> Result<budget::RequestBudget, ModelError> {
+        Ok(budget::from_body(&self.request_body(request)?, self.limits()))
     }
 
     async fn generate(
@@ -624,6 +688,84 @@ mod tests {
         assert_eq!(body["tools"][0]["function"]["name"], "search");
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["stop"], json!(["Observation:"]));
+    }
+
+    #[test]
+    fn output_limits_respect_openai_field_names_and_smaller_requests() {
+        let request = GenerateRequest::new(vec![Message::user("hi")]);
+        let options = HttpModelOptions::new("m", "").max_tokens(512);
+        let body = HttpModel::new(options.clone()).request_body(&request).unwrap();
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("max_completion_tokens").is_none());
+        let mut limits = ModelLimits {
+            context_window: std::num::NonZeroU32::new(4096),
+            ..ModelLimits::default()
+        };
+        let window_only = HttpModel::new(options.clone().limits(limits));
+        assert!(window_only.request_body(&request).unwrap().get("max_tokens").is_none());
+
+        limits.max_output_tokens = std::num::NonZeroU32::new(256);
+        let options = options.limits(limits);
+        let body = HttpModel::new(options.clone()).request_body(&request).unwrap();
+        assert_eq!(body["max_tokens"], 256);
+        for (key, other) in
+            [("max_tokens", "max_completion_tokens"), ("max_completion_tokens", "max_tokens")]
+        {
+            for (requested, expected) in [(32, 32), (1024, 256)] {
+                let model = HttpModel::new(options.clone().extra(key, json!(requested)));
+                let body = model.request_body(&request).unwrap();
+                assert_eq!(body[key], expected);
+                assert!(body.get(other).is_none());
+            }
+        }
+        let model = HttpModel::new(
+            options.extra("max_tokens", json!(128)).extra("max_completion_tokens", json!(8192)),
+        );
+        let body = model.request_body(&request).unwrap();
+        assert_eq!(body["max_completion_tokens"], 128);
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(model.request_body(&request).unwrap(), body);
+    }
+
+    #[test]
+    fn boxed_http_budget_uses_the_same_limits_and_body_errors() {
+        let request = GenerateRequest::new(vec![Message::user("hi")]);
+        let limits = ModelLimits {
+            context_window: std::num::NonZeroU32::new(2048),
+            max_output_tokens: std::num::NonZeroU32::new(128),
+        };
+        let options = HttpModelOptions::new("m", "").limits(limits);
+        let model = build_model(options.clone());
+        assert_eq!(model.limits(), limits);
+        assert!(model.budget(&request).is_ok());
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("512")] {
+            let options = options.clone().extra("max_completion_tokens", invalid);
+            let model = HttpModel::new(options);
+            assert!(matches!(model.request_body(&request), Err(ModelError::Encode { .. })));
+            let boxed: Box<dyn Model> = Box::new(model);
+            assert!(matches!(boxed.budget(&request), Err(ModelError::Encode { .. })));
+        }
+    }
+
+    #[test]
+    fn disabled_tools_cannot_be_restored_by_openai_extras() {
+        let request = GenerateRequest::new(vec![Message::user("Summarize.")])
+            .tools(vec![search_tool()])
+            .tool_choice(ToolChoice::None);
+        let model = HttpModel::new(
+            HttpModelOptions::new("m", "")
+                .extra("tools", json!([{}]))
+                .extra("tool_choice", json!("required"))
+                .extra("parallel_tool_calls", json!(true))
+                .extra("functions", json!([{}]))
+                .extra("function_call", json!("auto"))
+                .extra("temperature", json!(0.1)),
+        );
+        let body = model.request_body(&request).unwrap();
+        for key in ["tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"] {
+            assert!(body.get(key).is_none());
+        }
+        assert_eq!(body["temperature"], json!(0.1));
     }
 
     #[test]

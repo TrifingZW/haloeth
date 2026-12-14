@@ -6,6 +6,10 @@
 //! - 系统提示是记忆字段而非独立步骤类型：会话内不变，无需一个无行为的类型。
 //! - 动作步骤不保存模型输入消息：避免记忆随步数平方增长；审计需求由事件流承担。
 
+pub mod observation;
+
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::error::AgentError;
@@ -38,10 +42,25 @@ impl Step {
     pub fn to_messages(&self, summary_mode: bool) -> Vec<Message> {
         match self {
             Self::Task(step) => step.to_messages(summary_mode),
-            Self::Action(step) => step.to_messages(summary_mode),
+            Self::Action(step) => step.to_messages(summary_mode, &step.outcomes, render_outcome),
             Self::Planning(step) => step.to_messages(summary_mode),
             Self::FinalAnswer(step) => step.to_messages(summary_mode),
         }
+    }
+
+    /// 请求专用的整步投影。只对工具观测限量，历史与审核仍走原始渲染。
+    pub(crate) fn projected_messages(&self, planning: bool) -> Vec<Message> {
+        let Self::Action(step) = self else {
+            return self.to_messages(planning);
+        };
+
+        // 旧快照中的空标识无法配对；同批重复标识只回放第一对，不跨步骤去重。
+        let mut seen = HashSet::new();
+        let paired = step
+            .outcomes
+            .iter()
+            .filter(|&outcome| outcome.has_call_id() && seen.insert(outcome.call.id.as_str()));
+        step.to_messages(planning, paired, observation::project)
     }
 
     /// 返回该步骤消耗的 **Token** 用量。
@@ -114,7 +133,12 @@ impl ActionStep {
     ///
     /// 渲染顺序即上下文构建算法：助手文本 → 工具调用 → 逐条观测 → 错误与重试提示。
     /// 工具调用取自已执行的调用集合，保证每个调用都有对应的结果消息。
-    fn to_messages(&self, summary_mode: bool) -> Vec<Message> {
+    fn to_messages<'a>(
+        &self,
+        summary_mode: bool,
+        outcomes: impl IntoIterator<Item = &'a ToolOutcome>,
+        observe: fn(&ToolOutcome) -> Vec<ContentBlock>,
+    ) -> Vec<Message> {
         let mut messages = Vec::new();
 
         if let Some(output) = &self.model_output
@@ -124,18 +148,16 @@ impl ActionStep {
             messages.push(Message::new(Role::Assistant, output.content.clone()));
         }
 
-        let calls: Vec<ToolCall> =
-            self.outcomes.iter().map(|outcome| outcome.call.clone()).collect();
-        if !calls.is_empty() {
-            messages.push(Message::tool_calls(calls));
+        // 中途取消时模型可能还请求了未执行的调用。调用与响应必须来自同一条观测，
+        // 先把原值借给渲染器，避免为限量投影复制完整的媒体块。
+        let call_index = messages.len();
+        let mut calls = Vec::new();
+        for outcome in outcomes {
+            calls.push(outcome.call.clone());
+            messages.push(Message::tool_response_blocks(outcome.call.id.clone(), observe(outcome)));
         }
-
-        for outcome in &self.outcomes {
-            let observation = match &outcome.result {
-                Ok(output) => render_output(output),
-                Err(error) => vec![crate::message::ContentBlock::text(render_failure(error))],
-            };
-            messages.push(Message::tool_response_blocks(outcome.call.id.clone(), observation));
+        if !calls.is_empty() {
+            messages.insert(call_index, Message::tool_calls(calls));
         }
 
         if let Some(error) = &self.error {
@@ -153,6 +175,13 @@ pub struct ToolOutcome {
     pub call: ToolCall,
     /// 执行结果；失败时为工具错误。
     pub result: Result<crate::tool::ToolOutput, ToolError>,
+}
+
+impl ToolOutcome {
+    /// 投影与历史选择共用同一配对条件，不改写提供方的原始标识。
+    pub(crate) fn has_call_id(&self) -> bool {
+        !self.call.id.trim().is_empty()
+    }
 }
 
 /// 计划步骤。
@@ -250,6 +279,14 @@ impl Memory {
         }
         messages.extend(self.steps.iter().flat_map(|step| step.to_messages(summary_mode)));
         messages
+    }
+}
+
+/// 完整观测只用于原始记忆视图，不经过请求限量或标识过滤。
+fn render_outcome(outcome: &ToolOutcome) -> Vec<ContentBlock> {
+    match &outcome.result {
+        Ok(output) => render_output(output),
+        Err(error) => vec![ContentBlock::text(render_failure(error))],
     }
 }
 
@@ -537,6 +574,99 @@ mod tests {
 
         assert!(memory.steps.is_empty());
         assert_eq!(memory.system_prompt, "system prompt");
+    }
+
+    #[test]
+    fn projected_observations_do_not_replace_raw_history() {
+        let mut memory = Memory::new("system");
+        let blocks = vec![
+            ContentBlock::text("x".repeat(1024 * 1024)),
+            ContentBlock::Image(ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: "AAAA".repeat(1024),
+            }),
+        ];
+        let outcome = ToolOutcome {
+            call: search_call(),
+            result: Ok(crate::tool::ToolOutput::Blocks(blocks.clone())),
+        };
+        let expected = observation::project(&outcome);
+        memory.push(Step::Action(ActionStep {
+            outcomes: vec![outcome],
+            ..trivial_action(1)
+        }));
+
+        for planning in [false, true] {
+            let messages = memory.steps[0].projected_messages(planning);
+            let response = messages.last().expect("tool response");
+            assert_eq!(response.content, expected);
+            assert_ne!(response.content, blocks);
+            assert_eq!(messages, memory.steps[0].projected_messages(planning));
+        }
+        assert_eq!(memory.history()[2].content, blocks);
+        assert_eq!(memory.context()[3].content, blocks);
+        assert_eq!(memory.summary()[1].content, blocks);
+    }
+
+    #[test]
+    fn projection_pairs_only_recorded_results_even_after_cancellation() {
+        let first = search_call();
+        let mut cancelled = search_call();
+        cancelled.id = "cancelled".into();
+        let mut missing = search_call();
+        missing.id = "never_started".into();
+        let mut output = Message::assistant("Looking up both sources.");
+        output.tool_calls = vec![first.clone(), cancelled.clone(), missing];
+        let step = Step::Action(ActionStep {
+            model_output: Some(output),
+            outcomes: vec![
+                ToolOutcome {
+                    call: first.clone(),
+                    result: Ok(json!("found").into()),
+                },
+                ToolOutcome {
+                    call: cancelled.clone(),
+                    result: Err(ToolError::Cancelled {
+                        name: "search".into(),
+                    }),
+                },
+            ],
+            ..trivial_action(1)
+        });
+
+        let messages = step.projected_messages(false);
+        assert_eq!(messages.len(), 4);
+        assert!(messages[0].tool_calls.is_empty());
+        assert_eq!(messages[1].tool_calls, [first, cancelled]);
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("cancelled"));
+        assert!(matches!(&messages[3].content[0], ContentBlock::Text(text)
+            if !text.contains(RETRY_HINT)));
+        assert_eq!(step.projected_messages(true), messages[1..]);
+    }
+
+    #[test]
+    fn projection_does_not_invent_results_or_reuse_ambiguous_ids() {
+        let mut action = trivial_action(1);
+        action.model_output = Some(Message::tool_calls(vec![search_call()]));
+        assert!(Step::Action(action.clone()).projected_messages(false).is_empty());
+
+        action.model_output = None;
+        for id in ["", "same", "same"] {
+            let mut call = search_call();
+            call.id = id.into();
+            action.outcomes.push(ToolOutcome {
+                call,
+                result: Ok(json!("result").into()),
+            });
+        }
+        let step = Step::Action(action);
+        let messages = step.projected_messages(false);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].tool_calls.len(), 1);
+        assert_eq!(messages[0].tool_calls[0].id, "same");
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("same"));
+        assert_eq!(step.to_messages(false)[0].tool_calls.len(), 3);
     }
 
     #[test]
