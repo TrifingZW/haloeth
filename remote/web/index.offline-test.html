@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Haloeth Web 离线交互回归</title>
+<h1>Haloeth Web 离线交互回归</h1>
+<p>用现代浏览器直接打开本文件，再选择同目录的 index.html。无需服务、Node 或真实令牌。测试运行实际页面脚本，使用浏览器 DOM 和模拟传输；原生输入法与真实网络不在覆盖范围内。</p>
+<input id="page" type="file" accept=".html">
+<pre id="result" role="status"></pre>
+<script>
+'use strict';
+
+// 在被测页面自己的窗口中先安装模拟，之后才执行原页面脚本。
+function installMocks() {
+  const io = window.testIO = {
+    sockets: [], timers: new Map(), fetches: [], revoked: [], errors: [],
+  };
+  window.addEventListener('error', event => io.errors.push(event.message));
+  window.addEventListener('unhandledrejection', () => io.errors.push('未处理的 Promise 拒绝'));
+  let timerId = 0;
+  window.setTimeout = (fn, delay) => {
+    io.timers.set(++timerId, { fn, delay });
+    return timerId;
+  };
+  window.clearTimeout = id => io.timers.delete(id);
+  window.WebSocket = class FakeWebSocket {
+    static OPEN = 1;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      io.sockets.push(this);
+    }
+    open() { this.readyState = 1; this.onopen?.({}); }
+    send(text) {
+      if (this.readyState !== 1) throw new Error('假 WebSocket 未打开');
+      this.sent.push(JSON.parse(text));
+    }
+    receive(frame) { this.onmessage?.({ data: JSON.stringify({ v: 1, ...frame }) }); }
+    close(code) { this.readyState = 2; this.clientClose = code; }
+    drop(code = 1006) { this.readyState = 3; this.onclose?.({ code }); }
+  };
+  window.fetch = (url, options) => new Promise(resolve => io.fetches.push({ url, options, resolve }));
+  const revoke = URL.revokeObjectURL.bind(URL);
+  URL.revokeObjectURL = url => { io.revoked.push(url); revoke(url); };
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+async function mount(source) {
+  const frame = document.createElement('iframe');
+  frame.hidden = true;
+  // 允许触发表单的 submit 事件；CSP 仍禁止表单导航。
+  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+  const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
+  const prelude = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">`
+    + `<script>(${installMocks.toString()})();<\/script>`;
+  frame.srcdoc = source.replace(/<head(?:\s[^>]*)?>/i, head => head + prelude);
+  document.body.appendChild(frame);
+  await loaded;
+  return frame;
+}
+
+const sessionId = 'test-session';
+const welcome = {
+  protocol: 1, server: { name: 'fake', version: '1', platform: 'test' },
+  state: { active_session_id: sessionId, title: '离线会话', status: 'idle', models: [],
+    features: [], grants: [], approval_mode: 'manual', usage: { total: { input: 0, output: 0 } } },
+  sessions: [{ id: sessionId, title: '离线会话', updated_at: 0, message_count: 0 }],
+};
+const pending = { type: 'activity', id: 'approval-1', title: '确认操作', detail: '模拟审批',
+  status: 'pending', expanded: false };
+const firstToken = 'fake-device-one';
+const nextToken = 'fake-device-two';
+
+function setup(frame) {
+  const w = frame.contentWindow;
+  const io = w.testIO;
+  assert(io, '未能安装模拟传输；请选择同目录的 index.html');
+  const $ = selector => w.document.querySelector(selector);
+  const form = $('#pairing');
+  const token = $('#pair-token');
+  const pairButton = $('[type=submit]');
+  const send = $('#send');
+  const input = $('#input');
+  const transcript = $('#transcript');
+  const pair = value => { token.value = value; pairButton.click(); };
+  const ok = (ws, req, result = {}) => ws.receive({ id: req.id, ok: true, result });
+  const err = (ws, req, code) => ws.receive({ id: req.id, ok: false, error: { code, message: '模拟错误' } });
+  const notify = (ws, seq, op, params) => ws.receive({ seq, op, params });
+  const snapshot = (ws, seq = 0, entries = [], streaming = null) => {
+    notify(ws, seq, 'transcript.reset', { session_id: sessionId, entries, streaming });
+  };
+  const replyWelcome = ws => ok(ws, ws.sent[0], welcome);
+  const last = ws => ws.sent.at(-1);
+  const nextRetry = delay => {
+    assert(io.timers.size === 1, '应只有一个重连计时器');
+    const [id, timer] = io.timers.entries().next().value;
+    assert(timer.delay === delay, '退避时间不正确');
+    io.timers.delete(id);
+    timer.fn();
+    return io.sockets.at(-1);
+  };
+  const checkHello = (ws, expectedToken) => {
+    assert(/^ws:\/\/[^/?#]*\/v1$/.test(ws.url), 'WS URL 必须仅指向 /v1，无查询串');
+    ws.open();
+    ws.open();
+    assert(ws.sent.length === 1 && last(ws).op === 'hello' && last(ws).v === 1
+      && last(ws).params.token === expectedToken, '同一连接必须只发送一次 hello，且使用当次令牌');
+  };
+  const enter = props => {
+    const { keyCode, ...options } = props || {};
+    const event = new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...options });
+    if (keyCode !== undefined) Object.defineProperty(event, 'keyCode', { value: keyCode });
+    input.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  return { w, io, $, form, token, pairButton, send, input, transcript, pair, ok, err, notify,
+    snapshot, replyWelcome, last, nextRetry, checkHello, enter };
+}
+
+const cases = [
+  ['空令牌、实际表单、连点、首份空快照与 IME', t => {
+    const { w, io, form, token, pairButton, send, input, transcript, pair, snapshot,
+      replyWelcome, checkHello, last, enter, ok } = t;
+    assert(!form.hidden && send.disabled && pairButton.form === form && token.form === form, '初始配对控件与表单未正确关联');
+    pair('');
+    pair('   ');
+    assert(io.sockets.length === 0 && !form.hidden, '空令牌不能连接');
+    pair(` ${firstToken} `);
+    pair(firstToken);
+    assert(io.sockets.length === 1 && form.hidden, '连点不应重复启动配对');
+    const ws = io.sockets[0];
+    checkHello(ws, firstToken);
+    snapshot(ws, 1, [{ type: 'text', role: 'user', text: '不应显示' }]);
+    assert(send.disabled && !transcript.textContent, '未收到 welcome 不应应用快照');
+    replyWelcome(ws);
+    input.value = '候选词';
+    send.click();
+    assert(send.disabled && ws.sent.length === 1 && input.value === '候选词', '仅收到 welcome 不应丢草稿或开放发送');
+    snapshot(ws, 0);
+    assert(!send.disabled && transcript.children.length === 0, '合法 seq=0 空快照应开放发送');
+    input.dispatchEvent(new w.CompositionEvent('compositionstart'));
+    assert(!enter(), '组合输入中的 Enter 应交给 IME');
+    send.click();
+    input.dispatchEvent(new w.CompositionEvent('compositionend'));
+    assert(!enter({ isComposing: true }) && !enter({ keyCode: 229 }) && !enter({ shiftKey: true }), '应保留 IME 与换行键行为');
+    assert(ws.sent.length === 1, '确认候选词不应发送');
+    assert(enter() && last(ws).op === 'message.send' && last(ws).params.text === '候选词', '普通 Enter 应发送');
+    input.value = '后来输入';
+    ok(ws, last(ws));
+    assert(!send.disabled && input.value === '后来输入', '成功响应不得改写后来输入');
+  }],
+  ['待审快照、流式追加、审批完成与撤销换令牌', t => {
+    const { io, $, form, token, send, transcript, pair, snapshot, notify, replyWelcome, checkHello, last, ok } = t;
+    pair(firstToken);
+    const ws = io.sockets[0];
+    checkHello(ws, firstToken);
+    replyWelcome(ws);
+    snapshot(ws, 10, [
+      { type: 'text', role: 'user', text: '用户消息' }, pending,
+      { ...pending, id: 'history', status: 'allowed' },
+      { ...pending, id: 'model-review', status: 'running' },
+    ], { role: 'assistant', text: '首段' });
+    notify(ws, 10, 'message.delta', { text: '重复水位' });
+    notify(ws, 11, 'message.delta', { text: '续段' });
+    assert($('.user').textContent === '用户消息' && $('.assistant').textContent === '首段续段', '快照应恢复已完成行和打开的流式行');
+    assert(transcript.querySelectorAll('.actions').length === 1, '只给 pending 状态提供操作');
+    const [allow, , deny] = transcript.querySelectorAll('.actions button');
+    allow.click();
+    deny.click();
+    assert(ws.sent.length === 2 && last(ws).op === 'approval.resolve' && last(ws).params.id === pending.id
+      && last(ws).params.decision === 'allow_once', '待审按钮应使用原活动 ID 且提交一次');
+    ok(ws, last(ws));
+    notify(ws, 12, 'approval.resolved', { id: pending.id, decision: 'allow_once', reason: '已处理' });
+    assert(!$('.actions'), '审批结果应移除操作');
+    notify(ws, 13, 'approval.requested', { id: 'automatic', tool: 'demo', summary: '模型审批', risk: 'low', manual: false, effects: [] });
+    assert(!$('.actions'), '模型审批不得显示人工按钮');
+    snapshot(ws, 14, [pending]);
+    const stale = $('.actions button');
+    ws.drop(4403);
+    assert(!form.hidden && !token.value && send.disabled && $('#cancel').disabled && $('#new-session').disabled
+      && $('#sessions').disabled && !transcript.children.length && io.timers.size === 0, '撤销必须清理界面并停止旧令牌重试');
+    pair(nextToken);
+    const replacement = io.sockets[1];
+    checkHello(replacement, nextToken);
+    replyWelcome(replacement);
+    snapshot(replacement, 0, [pending]);
+    stale.onclick();
+    ws.open();
+    snapshot(ws, 15);
+    ws.drop(4403);
+    assert(!send.disabled && $('.actions') && replacement.sent.length === 1, '旧连接事件与已拆除的审批按钮不得影响新连接');
+  }],
+  ['非法快照和握手错误可直接重新配对', t => {
+    const { io, form, send, pair, notify, snapshot, replyWelcome, checkHello, err } = t;
+    pair(firstToken);
+    const ws = io.sockets[0];
+    checkHello(ws, firstToken);
+    replyWelcome(ws);
+    notify(ws, 0, 'transcript.reset', { session_id: sessionId, entries: [null] });
+    assert(send.disabled && !form.hidden && ws.clientClose === 4400 && !io.timers.size, '应用快照失败不得进入就绪');
+    pair(nextToken);
+    const retry = io.sockets[1];
+    checkHello(retry, nextToken);
+    err(retry, retry.sent[0], 'unauthorized');
+    assert(!form.hidden && send.disabled && !io.timers.size, '握手错误须回到配对且不重试旧令牌');
+    pair(firstToken);
+    const replacement = io.sockets[2];
+    checkHello(replacement, firstToken);
+    replyWelcome(replacement);
+    snapshot(replacement);
+    assert(!send.disabled, '失败后重新配对应该可用');
+  }],
+  ['busy、未确认草稿、退避重连和迟到响应', t => {
+    const { io, $, send, input, pair, snapshot, replyWelcome, checkHello, last, err, ok, nextRetry } = t;
+    pair(firstToken);
+    const ws = io.sockets[0];
+    checkHello(ws, firstToken);
+    replyWelcome(ws);
+    snapshot(ws, 42);
+    input.value = ' 原始 busy 文本 ';
+    send.click();
+    err(ws, last(ws), 'busy');
+    assert(input.value === ' 原始 busy 文本 ' && !send.disabled, 'busy 应恢复输入框中的原文');
+    send.click();
+    const busyReq = last(ws);
+    input.value = '后来草稿';
+    send.click();
+    assert(last(ws) === busyReq && send.disabled, '待确认时不得重复发送');
+    err(ws, busyReq, 'busy');
+    $('#restore-draft').click();
+    assert(input.value === '后来草稿', '取回原文不得覆盖正在编辑的文字');
+    input.value = '';
+    $('#restore-draft').click();
+    assert(input.value === ' 原始 busy 文本 ', 'busy 原文应可单独取回');
+    input.value = '未确认消息';
+    send.click();
+    const pendingSend = last(ws);
+    input.value = '掉线前的新草稿';
+    ws.drop();
+    assert(send.disabled && input.value === '掉线前的新草稿' && $('#draft-note').textContent.includes('可能已送达'), '掉线要保留新草稿并标明结果未知');
+    const retry = nextRetry(1000);
+    checkHello(retry, firstToken);
+    retry.drop();
+    const replacement = nextRetry(2000);
+    checkHello(replacement, firstToken);
+    replyWelcome(replacement);
+    snapshot(replacement, 0);
+    ok(ws, pendingSend);
+    assert(replacement.sent.length === 1 && input.value === '掉线前的新草稿' && !send.disabled, '重连不能重发或用迟到响应污染新连接');
+    input.value = '';
+    $('#restore-draft').click();
+    assert(input.value === '未确认消息' && replacement.sent.length === 1, '未知结果原文只能手动取回，不自动发送');
+    replacement.drop();
+    assert([...io.timers.values()][0]?.delay === 1000, '只有成功应用快照才重置退避');
+    const staleTimer = [...io.timers.values()][0];
+    $('#re-pair').click();
+    pair(nextToken);
+    const count = io.sockets.length;
+    staleTimer.fn();
+    assert(io.sockets.length === count && !io.timers.size, '主动换令牌后，旧计时器不得重连');
+    checkHello(io.sockets.at(-1), nextToken);
+  }],
+  ['图片通过 Bearer 请求；重置释放对象 URL 并忽略迟到鉴权结果', async t => {
+    const { io, $, form, send, pair, snapshot, notify, replyWelcome, checkHello } = t;
+    pair(firstToken);
+    const ws = io.sockets[0];
+    checkHello(ws, firstToken);
+    replyWelcome(ws);
+    const image = { type: 'image', path: 'offline image.png', caption: '离线图片' };
+    snapshot(ws, 0, [image]);
+    const [first] = io.fetches;
+    assert(first?.url === '/v1/assets?path=offline%20image.png'
+      && first.options.headers.Authorization === `Bearer ${firstToken}`, '图片令牌只能放在授权头');
+    first.resolve({ ok: true, blob: () => new Blob([], { type: 'image/png' }) });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const url = $('img').getAttribute('src');
+    assert(url?.startsWith('blob:'), '图片应从对象 URL 显示');
+    notify(ws, 1, 'images.appended', { items: [image] });
+    const late = io.fetches[1];
+    snapshot(ws, 2);
+    assert(late.options.signal.aborted && io.revoked.includes(url) && !$('img'), '重置须取消图片加载并释放 Blob URL');
+    late.resolve({ ok: false, status: 401 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert(form.hidden && !send.disabled, '上一份快照的迟到 401 不得影响当前界面');
+    notify(ws, 3, 'images.appended', { items: [image] });
+    io.fetches[2].resolve({ ok: false, status: 401 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert(!form.hidden && send.disabled && !$('img'), '当前图片请求若被拒绝须回到配对');
+  }],
+];
+
+const pick = document.getElementById('page');
+const result = document.getElementById('result');
+pick.addEventListener('change', async () => {
+  if (!pick.files.length) return;
+  pick.disabled = true;
+  result.textContent = '';
+  let passed = 0;
+  try {
+    const source = await pick.files[0].text();
+    for (const [name, exercise] of cases) {
+      const frame = await mount(source);
+      try {
+        const t = setup(frame);
+        await exercise(t);
+        assert(!t.io.errors.length, '页面脚本出现未捕获错误');
+        result.textContent += `通过：${name}\n`;
+        ++passed;
+      } catch (error) {
+        result.textContent += `失败：${name}（${error.message}）\n`;
+      } finally {
+        frame.remove();
+      }
+    }
+    result.textContent += `\n${passed}/${cases.length} 组通过。`;
+  } catch (error) {
+    result.textContent += `无法加载：${error.message}`;
+  } finally {
+    pick.value = '';
+    pick.disabled = false;
+  }
+});
+</script>
+</html>

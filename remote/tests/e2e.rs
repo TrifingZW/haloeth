@@ -11,8 +11,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use remote::proto::dto::{
-    AccessDto, AppStateDto, ApprovalModeDto, ModelRefDto, ServerInfoDto, SessionStatusDto,
-    SnapshotDto, UsageDto,
+    AccessDto, AppStateDto, ApprovalModeDto, CompactStateDto, ContextDto, ModelRefDto,
+    ServerInfoDto, SessionStatusDto, SnapshotDto, UsageDto,
 };
 use remote::proto::{Command, Notification, RemoteError};
 use remote::{
@@ -80,6 +80,7 @@ impl RemoteHost for TestHost {
                 session_id: "s1".into(),
                 entries: Vec::new(),
                 streaming: None,
+                context: Some(sample_context()),
                 watermark: 7,
             })
             .expect("snapshot")),
@@ -101,6 +102,7 @@ impl RemoteHost for TestHost {
                             session_id: "s1".into(),
                             entries: Vec::new(),
                             streaming: None,
+                            context: Some(sample_context()),
                             watermark: 12,
                         })
                         .expect("snapshot"),
@@ -149,7 +151,16 @@ async fn handshake_streams_notifications_with_sequence_numbers() {
     let (seq, notification) =
         client.next_notification().await.expect("应当读到快照").expect("连接保持打开");
     assert_eq!(seq, 7, "连接后的快照使用计数器高水位");
-    assert!(matches!(notification, Notification::TranscriptReset(_)));
+    match notification {
+        Notification::TranscriptReset(reset) => {
+            let context = reset.context.expect("快照应当携带上下文");
+            assert_eq!(context.session_id, "s1");
+            assert_eq!(context.estimated_input, Some(1234));
+            assert_eq!(context.context_window, Some(8192));
+            assert_eq!(context.compact, Some(CompactStateDto::Running));
+        }
+        other => panic!("预期快照，实际为 {other:?}"),
+    }
 
     host.publish(
         8,
@@ -421,7 +432,20 @@ fn sample_state() -> AppStateDto {
         features: Vec::new(),
         grants: Vec::new(),
         approval_mode: ApprovalModeDto::Rules,
-        usage: UsageDto::default(),
+        usage: UsageDto {
+            total: Default::default(),
+            by_model: Default::default(),
+            context: Some(sample_context()),
+        },
+    }
+}
+
+fn sample_context() -> ContextDto {
+    ContextDto {
+        session_id: "s1".into(),
+        estimated_input: Some(1234),
+        context_window: Some(8192),
+        compact: Some(CompactStateDto::Running),
     }
 }
 
@@ -477,7 +501,16 @@ async fn resume_replays_missed_notifications_and_falls_back_to_snapshots() {
     let (seq, notification) =
         client.next_notification().await.expect("应当读到重置").expect("连接保持打开");
     assert_eq!(seq, 12, "回退快照使用当前水位");
-    assert!(matches!(notification, Notification::TranscriptReset(_)));
+    match notification {
+        Notification::TranscriptReset(reset) => {
+            assert_eq!(reset.session_id, "s1");
+            assert_eq!(
+                reset.context.as_ref().map(|context| context.session_id.as_str()),
+                Some("s1")
+            );
+        }
+        other => panic!("预期快照，实际为 {other:?}"),
+    }
     handle.stop();
 }
 

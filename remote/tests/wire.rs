@@ -26,6 +26,7 @@ fn every_notification_keeps_its_documented_op_name() {
                 session_id: "s1".into(),
                 entries: Vec::new(),
                 streaming: None,
+                context: None,
             }),
             "transcript.reset",
         ),
@@ -119,6 +120,7 @@ fn every_notification_keeps_its_documented_op_name() {
                     output: 2,
                 },
                 by_model: Default::default(),
+                context: None,
             }),
             "usage.changed",
         ),
@@ -327,7 +329,108 @@ fn app_state_serialises_with_the_documented_fields() {
     assert_eq!(value["features"][0]["kind"], json!("tool"));
     assert_eq!(value["grants"][0]["access"], json!("write"));
     assert_eq!(value["approval_mode"], json!("rules"));
-    assert_eq!(value["usage"]["total"], json!({"input":10,"output":20}));
+    assert_eq!(value["usage"]["total"], json!({ "input": 10, "output": 20 }));
+    assert!(value["usage"].get("context").is_none(), "未知上下文不写入线格式");
+}
+
+#[test]
+fn context_is_additive_and_estimates_stay_out_of_usage_totals() {
+    let usage = UsageDto {
+        total: UsagePairDto {
+            input: 10,
+            output: 20,
+        },
+        by_model: Default::default(),
+        context: Some(ContextDto {
+            session_id: "s1".into(),
+            estimated_input: Some(9000),
+            context_window: Some(128000),
+            compact: Some(CompactStateDto::Running),
+        }),
+    };
+    let value = serde_json::to_value(&usage).expect("序列化");
+    assert_eq!(value["total"], json!({ "input": 10, "output": 20 }));
+    assert_eq!(
+        value["context"],
+        json!({
+            "session_id": "s1",
+            "estimated_input": 9000,
+            "context_window": 128000,
+            "compact": "running",
+        })
+    );
+}
+
+#[test]
+fn unknown_context_values_are_omitted_and_unknown_stages_degrade() {
+    let empty = ContextDto {
+        session_id: "s1".into(),
+        estimated_input: None,
+        context_window: None,
+        compact: None,
+    };
+    assert_eq!(serde_json::to_value(&empty).expect("序列化"), json!({ "session_id": "s1" }));
+
+    let parsed: ContextDto = serde_json::from_value(json!({
+        "session_id": "s1",
+        "estimated_input": 5,
+        "context_window": 100,
+        "compact": "future",
+        "summary": "不得上线的摘要正文",
+    }))
+    .expect("未知字段与阶段必须降级");
+    assert_eq!(parsed.estimated_input, Some(5));
+    assert_eq!(parsed.context_window, Some(100));
+    assert_eq!(parsed.compact, Some(CompactStateDto::Unknown));
+}
+
+#[test]
+fn older_usage_and_transcript_frames_remain_valid() {
+    let usage: UsageDto = serde_json::from_value(json!({
+        "total": { "input": 1, "output": 2 },
+        "by_model": {},
+    }))
+    .expect("旧用量帧仍然有效");
+    assert_eq!(usage.context, None);
+
+    let reset: TranscriptReset = serde_json::from_value(json!({
+        "session_id": "s1",
+        "entries": [],
+        "streaming": null,
+    }))
+    .expect("旧快照帧仍然有效");
+    assert_eq!(reset.context, None);
+}
+
+#[test]
+fn snapshot_and_usage_notifications_carry_optional_context() {
+    let context = ContextDto {
+        session_id: "s1".into(),
+        estimated_input: Some(64),
+        context_window: None,
+        compact: None,
+    };
+    let reset = Notification::TranscriptReset(TranscriptReset {
+        session_id: "s1".into(),
+        entries: Vec::new(),
+        streaming: None,
+        context: Some(context.clone()),
+    });
+    let (op, params) = reset.envelope();
+    assert_eq!(params["context"], json!({ "session_id": "s1", "estimated_input": 64 }));
+    assert_eq!(Notification::from_envelope(&op, params), Some(reset));
+
+    let usage = Notification::UsageChanged(remote::proto::notify::UsageChanged {
+        total: UsagePairDto {
+            input: 1,
+            output: 2,
+        },
+        by_model: Default::default(),
+        context: Some(context),
+    });
+    let (op, params) = usage.envelope();
+    assert_eq!(params["context"], json!({ "session_id": "s1", "estimated_input": 64 }));
+    assert_eq!(Notification::from_envelope(&op, params), Some(usage));
 }
 
 #[test]
@@ -389,6 +492,7 @@ fn sample_state() -> AppStateDto {
                 output: 20,
             },
             by_model: Default::default(),
+            context: None,
         },
     }
 }

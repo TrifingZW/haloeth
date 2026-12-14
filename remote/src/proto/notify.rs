@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::dto::{
-    AppStateDto, ApprovalDecisionDto, ChatRoleDto, ImageItemDto, RiskLevelDto, SessionStatusDto,
-    SessionSummaryDto, StreamingDto, TranscriptEntryDto, UsagePairDto,
+    AppStateDto, ApprovalDecisionDto, ChatRoleDto, ContextDto, ImageItemDto, RiskLevelDto,
+    SessionStatusDto, SessionSummaryDto, StreamingDto, TranscriptEntryDto, UsagePairDto,
 };
 
 /// 连接后推送的会话快照。
@@ -19,6 +19,9 @@ pub struct TranscriptReset {
     pub entries: Vec<TranscriptEntryDto>,
     /// 打开中的流式消息。
     pub streaming: Option<StreamingDto>,
+    /// 当前会话上下文；旧宿主不提供时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextDto>,
 }
 
 /// 追加一条完整文本行。
@@ -133,6 +136,9 @@ pub struct UsageChanged {
     pub total: UsagePairDto,
     /// 按模型拆分。
     pub by_model: BTreeMap<String, UsagePairDto>,
+    /// 当前会话上下文；旧宿主不提供时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextDto>,
 }
 
 /// 会话列表变化。

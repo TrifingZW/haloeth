@@ -106,6 +106,49 @@ pub enum ApprovalModeDto {
     Off,
 }
 
+/// 上下文压缩阶段。
+///
+/// 只描述进行到哪一步；摘要正文、原始步骤与新增权限都不上线。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum CompactStateDto {
+    /// 已排队，等待压缩。
+    Pending,
+    /// 正在压缩。
+    Running,
+    /// 本轮压缩已完成。
+    Done,
+    /// 本轮压缩失败。
+    Failed,
+    /// 服务端使用了当前客户端尚不认识的阶段。
+    Unknown,
+}
+
+impl From<CompactStateDto> for String {
+    fn from(state: CompactStateDto) -> Self {
+        match state {
+            CompactStateDto::Pending => "pending",
+            CompactStateDto::Running => "running",
+            CompactStateDto::Done => "done",
+            CompactStateDto::Failed => "failed",
+            CompactStateDto::Unknown => "unknown",
+        }
+        .to_owned()
+    }
+}
+
+impl From<String> for CompactStateDto {
+    fn from(value: String) -> Self {
+        match value.as_str() {
+            "pending" => Self::Pending,
+            "running" => Self::Running,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// 功能类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,7 +222,29 @@ pub struct UsagePairDto {
     pub output: u32,
 }
 
-/// **Token** 用量；总量与按模型拆分。
+/// 当前会话的上下文占用；估算值与累计实耗分属两个字段。
+///
+/// `estimated_input` 与 `context_window` 未知时省略；`compact` 只在压缩流程
+/// 有明确阶段时出现。客户端必须按 `session_id` 拒绝对其它会话的应用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextDto {
+    /// 该上下文所属的会话标识符。
+    pub session_id: String,
+    /// 下一次请求的估算输入 **Token**；不并入用量累计。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_input: Option<u32>,
+    /// 当前模型可用的上下文窗口。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    /// 压缩阶段；未压缩或未知时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<CompactStateDto>,
+}
+
+/// **Token** 用量；总量与按模型拆分，另附可选的当前会话上下文。
+///
+/// `total` 与 `by_model` 始终是累计实耗；`context` 只提供估算与窗口，
+/// 客户端不得把估算值累加进用量。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UsageDto {
     /// 总量。
@@ -187,6 +252,9 @@ pub struct UsageDto {
     /// 按模型拆分。
     #[serde(default)]
     pub by_model: BTreeMap<String, UsagePairDto>,
+    /// 当前会话上下文；旧宿主不提供时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextDto>,
 }
 
 /// 会话摘要。
@@ -304,6 +372,9 @@ pub struct SnapshotDto {
     pub entries: Vec<TranscriptEntryDto>,
     /// 打开中的流式消息。
     pub streaming: Option<StreamingDto>,
+    /// 当前会话上下文；未知时省略，绝不携带草稿或摘要正文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextDto>,
     /// 通知计数器高水位。
     pub watermark: u64,
 }

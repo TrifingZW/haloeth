@@ -122,10 +122,11 @@
 <header>
   <strong id="title">Haloeth 远程</strong>
   <span id="status" role="status">未连接</span>
-  <form id="pairing" hidden></form>
+  <form id="pairing">
     <input id="pair-token" type="password" placeholder="设备令牌" aria-label="设备令牌" autocomplete="off" required>
     <button type="submit">配对</button>
   </form>
+  <button id="re-pair" type="button" hidden>更换令牌</button>
   <select id="sessions" aria-label="会话" disabled></select>
   <span id="usage"></span>
 </header>
@@ -135,6 +136,7 @@
   <button id="send" disabled>发送</button>
   <button id="cancel" class="ghost" disabled>停止</button>
   <button id="new-session" class="ghost" disabled>新会话</button>
+  <button id="restore-draft" type="button" class="ghost" hidden>取回原文</button>
   <small id="draft-note" role="status"></small>
 </footer>
 <script>
@@ -151,12 +153,14 @@
     running: '运行中', ok: '完成', failed: '失败',
     pending: '等待确认', allowed: '已允许', denied: '已拒绝', interrupted: '已中断',
   };
+  const COMPACT = {
+    pending: '等待压缩', running: '压缩中', done: '已压缩', failed: '压缩失败',
+  };
 
   const state = {
-    ws: null, nextId: 0, cursor: -1, pending: new Map(),
-    token: null, streaming: null, thinking: null,
-    activities: new Map(), imageUrls: [], activeSession: null,
-    ready: false, sending: false, retryDelay: 1000,
+    connection: null, token: null, retryTimer: null, retryDelay: 1000,
+    streaming: null, thinking: null, activeSession: null, usage: null, context: null,
+    activities: new Map(), approvals: new Map(), imageLoad: null, imageUrls: [], drafts: [],
   };
 
   const transcript = document.getElementById('transcript');
@@ -170,10 +174,66 @@
   const newButton = document.getElementById('new-session');
   const pairing = document.getElementById('pairing');
   const tokenInput = document.getElementById('pair-token');
+  const rePairButton = document.getElementById('re-pair');
+  const restoreDraftButton = document.getElementById('restore-draft');
   const draftNote = document.getElementById('draft-note');
   let composing = false;
 
   function setStatus(text) { statusEl.textContent = text; }
+
+  function formatTokens(value) {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    return value >= 10000 ? `${(value / 1000).toFixed(1)}k` : `${value}`;
+  }
+
+  // 已知阶段用固定文案；未知阶段保留原值，旧帧缺少 context 时整段省略。
+  function compactText(compact) {
+    if (compact == null) return '';
+    if (typeof compact === 'string') return COMPACT[compact] || `压缩：${compact}`;
+    if (typeof compact === 'object' && typeof compact.stage === 'string') {
+      return COMPACT[compact.stage] || `压缩：${compact.stage}`;
+    }
+    return '压缩状态未知';
+  }
+
+  function applyContext(context) {
+    if (!context || typeof context.session_id !== 'string') return false;
+    if (state.activeSession && context.session_id !== state.activeSession) return false;
+    state.context = context;
+    return true;
+  }
+
+  function renderUsage() {
+    const parts = [];
+    if (state.usage) {
+      parts.push(`输入 ${state.usage.total.input} / 输出 ${state.usage.total.output}`);
+    }
+    const context = state.context;
+    if (context && (!state.activeSession || context.session_id === state.activeSession)) {
+      const estimated = formatTokens(context.estimated_input);
+      const window = formatTokens(context.context_window);
+      if (estimated && window) parts.push(`上下文 ${estimated} / ${window}`);
+      else if (estimated) parts.push(`上下文 ${estimated}`);
+      else if (window) parts.push(`窗口 ${window}`);
+      const compact = compactText(context.compact);
+      if (compact) parts.push(compact);
+    }
+    usageEl.textContent = parts.join(' · ');
+    usageEl.title = state.context?.session_id ? `上下文所属会话 ${state.context.session_id}` : '';
+  }
+
+  // 估算占用只用于展示，绝不并入 total / by_model。
+  function applyUsage(usage, context) {
+    if (usage && usage.total) {
+      state.usage = { total: usage.total, by_model: usage.by_model || {} };
+    }
+    if (context !== undefined) {
+      if (context) applyContext(context);
+      else state.context = null;
+    }
+    renderUsage();
+  }
+
   function append(className, text) {
     const el = document.createElement('div');
     el.className = className;
@@ -184,111 +244,167 @@
   }
   function failure(text) { append('error', text); }
 
-  function setReady(ready) {
-    state.ready = ready;
-    sendButton.disabled = !ready || state.sending;
-    sessionsEl.disabled = cancelButton.disabled = newButton.disabled = !ready;
-    for (const button of transcript.querySelectorAll('.actions button')) button.disabled = !ready;
+  function isReady(conn = state.connection) {
+    return !!conn && conn === state.connection && conn.phase === 'ready'
+      && conn.ws.readyState === WebSocket.OPEN;
   }
 
-  function request(op, params) {
-    return new Promise((resolve, reject) => {
-      if (state.ws?.readyState !== WebSocket.OPEN || (!state.ready && op !== 'hello')) {
-        reject({ code: 'closed', message: '连接已关闭' });
-        return;
-      }
-      const id = ++state.nextId;
-      state.pending.set(id, { resolve, reject });
-      try {
-        state.ws.send(JSON.stringify({ v: 1, id, op, params: params || {} }));
-      } catch {
-        state.pending.delete(id);
-        reject({ code: 'closed', message: '连接无法发送请求' });
-      }
-    });
+  function updateControls() {
+    const ready = isReady();
+    sendButton.disabled = !ready || state.connection.sending !== null;
+    sessionsEl.disabled = cancelButton.disabled = newButton.disabled = !ready;
+    for (const approval of state.approvals.values()) {
+      enableApproval(approval, ready && !approval.submitting);
+    }
+  }
+
+  function sendFrame(conn, op, params, done) {
+    const id = ++conn.nextId;
+    conn.pending.set(id, done);
+    try {
+      conn.ws.send(JSON.stringify({ v: 1, id, op, params }));
+    } catch {
+      endConnection(conn, 1006, true);
+    }
+  }
+
+  function request(conn, op, params, done) {
+    if (isReady(conn)) sendFrame(conn, op, params, done);
+  }
+
+  function showPairing(text) {
+    clearTimeout(state.retryTimer);
+    state.retryTimer = null;
+    state.retryDelay = 1000;
+    state.token = null;
+    tokenInput.value = '';
+    pairing.hidden = false;
+    rePairButton.hidden = true;
+    setStatus(text);
+    tokenInput.focus();
+  }
+
+  function endConnection(conn, code, closeSocket = false, pairMessage) {
+    if (state.connection !== conn) return;
+    state.connection = null;
+    if (conn.sending !== null) {
+      keepDraft(conn.sending, '未收到发送确认，消息可能已送达');
+      conn.sending = null;
+    }
+    conn.pending.clear();
+    clearTranscript();
+    state.activeSession = null;
+    state.usage = null;
+    state.context = null;
+    sessionsEl.replaceChildren();
+    titleEl.textContent = 'Haloeth 远程';
+    titleEl.title = '';
+    usageEl.textContent = '';
+    usageEl.title = '';
+    updateControls();
+    if (closeSocket) conn.ws.close(code === 1006 ? 1000 : code);
+
+    if (pairMessage || [4401, 4403, 4408].includes(code)) {
+      showPairing(pairMessage || (code === 4408 ? '鉴权超时，请重新配对' : '鉴权失败或设备已撤销，请重新配对'));
+    } else if ([4400, 4409, 4413].includes(code)) {
+      showPairing('协议不兼容或帧无效，请检查服务版本后重新配对');
+    } else {
+      setStatus(`${conn.closeStatus}，正在等待重连…`);
+      const timer = setTimeout(() => {
+        if (state.retryTimer !== timer) return;
+        state.retryTimer = null;
+        connect();
+      }, state.retryDelay);
+      state.retryTimer = timer;
+      state.retryDelay = Math.min(2 * state.retryDelay, 30000);
+    }
   }
 
   function connect() {
-    if (state.ws || !state.token) return;
+    if (state.connection || state.retryTimer !== null || !state.token) return;
     pairing.hidden = true;
-    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${scheme}://${location.host}/v1`);
-    state.ws = ws;
-    // 新的 hello 会收到全量快照；服务重启后的水位可能比上一条连接低。
-    state.cursor = -1;
-    let closeStatus = '连接断开';
+    rePairButton.hidden = false;
     setStatus('连接中…');
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+    let ws;
+    try {
+      ws = new WebSocket(`${scheme}://${location.host}/v1`);
+    } catch {
+      showPairing('无法建立连接，请重新配对');
+      return;
+    }
+    // 每次握手都从全量快照开始，服务重启后水位可能变小。
+    const conn = {
+      ws, phase: 'opening', cursor: -1, nextId: 0, pending: new Map(),
+      welcome: null, sending: null, closeStatus: '连接断开',
+    };
+    state.connection = conn;
 
-    ws.onopen = async () => {
+    ws.onopen = () => {
+      if (state.connection !== conn || conn.phase !== 'opening') return;
+      conn.phase = 'hello';
       setStatus('鉴权中…');
+      sendFrame(conn, 'hello', { token: state.token, client: { name: 'haloeth-web', version: '1' } }, frame => {
+        if (!frame.ok) {
+          endConnection(conn, 4403, true, '握手失败，请重新配对');
+          return;
+        }
+        const welcome = frame.result;
+        if (welcome?.protocol !== 1 || !welcome.state || !Array.isArray(welcome.sessions)) {
+          endConnection(conn, 4409, true);
+          return;
+        }
+        conn.welcome = welcome;
+        conn.phase = 'snapshot';
+        setStatus('正在同步会话…');
+      });
+    };
+
+    ws.onmessage = ({ data }) => {
+      if (state.connection !== conn) return;
       try {
-        const welcome = await request('hello', {
-          token: state.token, client: { name: 'haloeth-web', version: '1' },
-        });
-        if (state.ws !== ws) return;
-        if (welcome?.protocol !== 1 || !welcome.state) { ws.close(4409); return; }
-        renderSessions(welcome.sessions || []);
-        applyState(welcome.state);
+        const frame = JSON.parse(data);
+        if (frame?.v !== 1) { endConnection(conn, 4409, true); return; }
+        if (frame.id !== undefined) {
+          const done = conn.pending.get(frame.id);
+          if (!done) return;
+          if (typeof frame.ok !== 'boolean') throw new Error('invalid response');
+          conn.pending.delete(frame.id);
+          if (!frame.ok && frame.error?.code === 'unauthorized') endConnection(conn, 4403, true);
+          else done(frame);
+          return;
+        }
+        if (!Number.isSafeInteger(frame.seq) || frame.seq < 0) throw new Error('invalid sequence');
+        if (frame.seq <= conn.cursor) return;
+        if (frame.op === 'shutdown') {
+          conn.closeStatus = '服务已停止';
+          endConnection(conn, 1000, true);
+          return;
+        }
+        if (conn.phase === 'snapshot' && frame.op === 'transcript.reset') {
+          renderSessions(conn.welcome.sessions);
+          applyState(conn.welcome.state);
+          resetTranscript(conn, frame.params);
+          conn.cursor = frame.seq;
+          conn.welcome = null;
+          conn.phase = 'ready';
+          state.retryDelay = 1000;
+          updateControls();
+        } else if (conn.phase === 'ready') {
+          handle(conn, frame.op, frame.params || {});
+          conn.cursor = frame.seq;
+        }
       } catch {
-        if (state.ws !== ws) return;
-        state.token = null;
-        ws.close();
+        endConnection(conn, 4400, true);
       }
     };
 
-    ws.onmessage = (event) => {
-      let frame;
-      if (state.ws !== ws) return;
-      try { frame = JSON.parse(event.data); } catch { ws.close(4400); return; }
-      if (frame?.v !== 1) { ws.close(4409); return; }
-      if (frame.id !== undefined) {
-        const entry = state.pending.get(frame.id);
-        if (!entry) return;
-        state.pending.delete(frame.id);
-        if (frame.ok) entry.resolve(frame.result);
-        else entry.reject(frame.error || { code: 'internal', message: '未知错误' });
-        return;
-      }
-      if (!Number.isSafeInteger(frame.seq) || frame.seq < 0) { ws.close(4400); return; }
-      if (frame.seq <= state.cursor) return;
-      handle(frame.op, frame.params || {});
-      state.cursor = frame.seq;
-      if (frame.op === 'transcript.reset' && !state.ready) {
-        state.retryDelay = 1000;
-        setReady(true);
-      } else if (frame.op === 'shutdown') {
-        closeStatus = frame.params?.reason || '服务已停止';
-        setStatus(closeStatus);
-        setReady(false);
-        ws.close();
-      }
-    };
-
-    ws.onclose = ({ code }) => {
-      if (state.ws !== ws) return;
-      state.ws = null;
-      setReady(false);
-      for (const { reject } of state.pending.values()) {
-        reject({ code: 'closed', message: '连接已断开，未收到确认' });
-      }
-      state.pending.clear();
-      if (!state.token || code === 4401 || code === 4403) {
-        state.token = null;
-        pairing.hidden = false;
-        setStatus('鉴权失败，请重新配对');
-      } else if ([4400, 4409, 4413].includes(code)) {
-        setStatus('协议不兼容或帧无效，请检查服务版本后刷新');
-      } else {
-        setStatus(`${closeStatus}，正在等待重连…`);
-        setTimeout(connect, state.retryDelay);
-        state.retryDelay = Math.min(2 * state.retryDelay, 30000);
-      }
-    };
+    ws.onclose = ({ code }) => endConnection(conn, code);
   }
 
-  function handle(op, params) {
+  function handle(conn, op, params) {
     switch (op) {
-      case 'transcript.reset': resetTranscript(params); break;
+      case 'transcript.reset': resetTranscript(conn, params); break;
       case 'message.appended': closeStreaming(); closeThinking();
         append(params.role === 'user' ? 'row user' : 'row assistant', params.text); break;
       case 'message.delta': streamText(params.text); break;
@@ -297,12 +413,12 @@
       case 'reasoning.delta': thinkingDelta(params.text); break;
       case 'tool.started': closeStreaming(); closeThinking(); toolStarted(params); break;
       case 'tool.finished': toolFinished(params); break;
-      case 'approval.requested': approvalRequested(params); break;
+      case 'approval.requested': approvalRequested(conn, params); break;
       case 'approval.resolved': approvalResolved(params); break;
-      case 'images.appended': (params.items || []).forEach(item => addImage(item)); break;
+      case 'images.appended': (params.items || []).forEach(item => addImage(conn, item)); break;
       case 'plan.appended': card('card', '计划', params.text); break;
       case 'status.changed': setStatus(statusText(params)); break;
-      case 'usage.changed': usageEl.textContent = `输入 ${params.total.input} / 输出 ${params.total.output}`; break;
+      case 'usage.changed': applyUsage(params, params.context); break;
       case 'sessions.changed': renderSessions(params.summaries || []); break;
       case 'state.changed': applyState(params.state); break;
 
@@ -320,9 +436,15 @@
     titleEl.textContent = s.title || titleEl.textContent;
     setStatus(statusText(s));
     titleEl.title = s.selection ? `${s.selection.provider} / ${s.selection.model}` : '';
-    if (s.usage) usageEl.textContent = `输入 ${s.usage.total.input} / 输出 ${s.usage.total.output}`;
+    const previous = state.activeSession;
     state.activeSession = s.active_session_id;
     sessionsEl.value = state.activeSession;
+    if (previous && previous !== state.activeSession) {
+      state.usage = null;
+      state.context = null;
+    }
+    if (s.usage) applyUsage(s.usage, s.usage.context);
+    else renderUsage();
   }
 
   function renderSessions(summaries) {
@@ -389,111 +511,225 @@
       `${ACTIVE[params.ok ? 'ok' : 'failed']} · ${params.elapsed_ms} ms · ${params.preview || ''}`;
   }
 
-  function approvalRequested(params) {
-    const el = card('card approval', `需要确认：${params.summary}`,
-      `${params.tool} · 风险 ${params.risk}${params.manual ? '' : ' · 审核模型判定中'}`);
+  function enableApproval(approval, enabled) {
+    for (const button of approval.actions.children) button.disabled = !enabled;
+  }
+
+  function addApprovalActions(conn, id, el) {
     const actions = document.createElement('div');
     actions.className = 'actions';
-    const decide = (decision) => {
-      request('approval.resolve', { id: params.id, decision })
-        .catch(error => failure(`审批失败：${error.message || error.code}`));
-    };
-    const allow = document.createElement('button');
-    allow.className = 'allow';
-    allow.textContent = '允许一次';
-    allow.onclick = () => decide('allow_once');
-    const always = document.createElement('button');
-    always.className = 'allow';
-    always.textContent = '始终允许';
-    always.onclick = () => decide('allow_always');
-    const deny = document.createElement('button');
-    deny.className = 'deny';
-    deny.textContent = '拒绝';
-    deny.onclick = () => decide('deny');
-    actions.append(allow, always, deny);
+    const approval = { el, actions, submitting: false };
+    for (const [decision, label, style] of [
+      ['allow_once', '允许一次', 'allow'],
+      ['allow_always', '始终允许', 'allow'],
+      ['deny', '拒绝', 'deny'],
+    ]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = style;
+      button.textContent = label;
+      button.onclick = () => {
+        if (!isReady(conn) || state.approvals.get(id) !== approval || approval.submitting) return;
+        approval.submitting = true;
+        enableApproval(approval, false);
+        request(conn, 'approval.resolve', { id, decision }, frame => {
+          if (frame.ok || state.approvals.get(id) !== approval) return;
+          approval.submitting = false;
+          enableApproval(approval, isReady(conn));
+          failure('审批提交失败');
+        });
+      };
+      actions.appendChild(button);
+    }
     el.appendChild(actions);
-    state.approvals.set(params.id, el);
+    state.approvals.set(id, approval);
+    enableApproval(approval, isReady(conn));
   }
+
+  function approvalRequested(conn, params) {
+    if (state.approvals.has(params.id)) return;
+    const el = card('card approval', `需要确认：${params.summary}`,
+      `${params.tool} · 风险 ${params.risk}${params.manual ? '' : ' · 审核模型判定中'}`);
+    state.activities.set(params.id, el);
+    if (params.manual) addApprovalActions(conn, params.id, el);
+  }
+
   function approvalResolved(params) {
-    const el = state.approvals.get(params.id);
+    const el = state.activities.get(params.id);
     if (!el) return;
-    const actions = el.querySelector('.actions');
-    if (actions) actions.remove();
+    const approval = state.approvals.get(params.id);
+    if (approval) {
+      enableApproval(approval, false);
+      approval.actions.remove();
+      state.approvals.delete(params.id);
+    }
     el.querySelector('.meta').textContent =
       `已处理：${params.decision}${params.reason ? ` · ${params.reason}` : ''}`;
   }
 
-  function addImage(item) {
+  async function addImage(conn, item) {
     const img = document.createElement('img');
     img.alt = item.caption || '图片';
-    img.src = `/v1/assets?path=${encodeURIComponent(item.path)}&token=${encodeURIComponent(state.token || '')}`;
     transcript.appendChild(img);
-    transcript.scrollTop = transcript.scrollHeight;
+    const load = state.imageLoad;
+    const current = () => state.connection === conn && state.imageLoad === load;
+    try {
+      const response = await fetch(`/v1/assets?path=${encodeURIComponent(item.path)}`, {
+        headers: { Authorization: `Bearer ${state.token}` },
+        signal: load.signal, cache: 'no-store', redirect: 'error',
+      });
+      if (!current()) return;
+      if (response.status === 401 || response.status === 403) {
+        endConnection(conn, 4403, true);
+        return;
+      }
+      if (!response.ok) throw new Error('asset unavailable');
+      const blob = await response.blob();
+      if (!current()) return;
+      const url = URL.createObjectURL(blob);
+      state.imageUrls.push(url);
+      img.src = url;
+      transcript.scrollTop = transcript.scrollHeight;
+    } catch {
+      if (current()) img.alt = `${img.alt}（加载失败）`;
+    }
   }
 
-  function resetTranscript(params) {
-    transcript.innerHTML = '';
+  function clearTranscript() {
+    state.imageLoad?.abort();
+    state.imageLoad = null;
+    for (const url of state.imageUrls) URL.revokeObjectURL(url);
+    state.imageUrls = [];
+    for (const approval of state.approvals.values()) enableApproval(approval, false);
+    transcript.replaceChildren();
     state.activities.clear();
     state.approvals.clear();
-    state.streaming = null;
-    state.thinking = null;
-    for (const entry of params.entries || []) {
+    closeStreaming();
+    closeThinking();
+  }
+
+  function resetTranscript(conn, params) {
+    if (typeof params?.session_id !== 'string' || !Array.isArray(params.entries)) {
+      throw new Error('invalid snapshot');
+    }
+    clearTranscript();
+    state.imageLoad = new AbortController();
+    const previous = state.activeSession;
+    state.activeSession = params.session_id;
+    sessionsEl.value = state.activeSession;
+    // 切会话先清空旧值；同会话的旧帧省略 context 时保留现有估值。
+    if (previous && previous !== state.activeSession) state.context = null;
+    if (params.context) applyContext(params.context);
+    renderUsage();
+    for (const entry of params.entries) {
       if (entry.type === 'text') {
+        if (typeof entry.text !== 'string') throw new Error('invalid text');
         append(entry.role === 'user' ? 'row user' : 'row assistant', entry.text);
       } else if (entry.type === 'activity') {
-        const el = card('card', entry.title, entry.detail);
+        if (typeof entry.id !== 'string' || typeof entry.status !== 'string') throw new Error('invalid activity');
+        const el = card(entry.status === 'pending' ? 'card approval' : 'card', entry.title, entry.detail);
         el.querySelector('.meta').textContent =
           `${ACTIVE[entry.status] || entry.status}${entry.preview ? ` · ${entry.preview}` : ''}`;
-        if (entry.id) state.activities.set(entry.id, el);
+        state.activities.set(entry.id, el);
+        // v1 的快照只有活动记录；pending 才代表仍可操作的人工审批。
+        if (entry.status === 'pending') addApprovalActions(conn, entry.id, el);
       } else if (entry.type === 'image') {
-        addImage(entry);
+        if (typeof entry.path !== 'string') throw new Error('invalid image');
+        addImage(conn, entry);
       }
     }
-    if (params.streaming) {
-      const el = document.createElement('div');
-      el.className = 'row assistant';
-      el.textContent = params.streaming.text;
-      transcript.appendChild(el);
-      state.streaming = el;
+    if (params.streaming != null) {
+      if (typeof params.streaming.text !== 'string') throw new Error('invalid stream');
+      state.streaming = append(params.streaming.role === 'user' ? 'row user' : 'row assistant', params.streaming.text);
     }
     transcript.scrollTop = transcript.scrollHeight;
   }
 
-  async function sendMessage() {
-    const text = input.value.trim();
-    if (!text) return;
-    input.value = '';
-    try {
-      await request('message.send', { text });
-    } catch (error) {
-      if (error.code === 'busy') {
-        input.value = (error.data && error.data.text) || text;
-        setStatus('运行中，无法发送');
-      } else {
-        failure(`发送失败：${error.message || error.code}`);
-      }
-    }
+  function updateDraftNote() {
+    const saved = state.drafts[0];
+    restoreDraftButton.hidden = !saved;
+    draftNote.textContent = saved ? `${saved.reason}；已保留原文（${state.drafts.length} 条）` : '';
   }
 
-  document.getElementById('send').onclick = sendMessage;
-  document.getElementById('cancel').onclick = () => {
-    request('run.cancel').catch(error => failure(`取消失败：${error.message || error.code}`));
+  function keepDraft(draft, reason) {
+    state.drafts.push({ draft, reason });
+    updateDraftNote();
+  }
+
+  function sendMessage() {
+    const conn = state.connection;
+    if (!isReady(conn) || conn.sending !== null || composing) return;
+    const draft = input.value;
+    const text = draft.trim();
+    if (!text) return;
+    conn.sending = draft;
+    input.value = '';
+    updateControls();
+    request(conn, 'message.send', { text }, frame => {
+      conn.sending = null;
+      updateControls();
+      if (frame.ok) return;
+      if (frame.error?.code === 'busy') {
+        if (!input.value && !composing) input.value = draft;
+        else keepDraft(draft, '运行中，未发送');
+        setStatus('运行中，无法发送');
+      } else {
+        keepDraft(draft, '发送失败');
+        failure('发送失败');
+      }
+    });
+  }
+
+  pairing.addEventListener('submit', event => {
+    event.preventDefault();
+    if (state.token || state.connection || state.retryTimer !== null) return;
+    const token = tokenInput.value.trim();
+    if (!token) { setStatus('请输入设备令牌'); return; }
+    tokenInput.value = '';
+    state.token = token;
+    connect();
+  });
+  rePairButton.onclick = () => {
+    const message = '请输入新的设备令牌';
+    if (state.connection) endConnection(state.connection, 1000, true, message);
+    else showPairing(message);
   };
-  document.getElementById('new-session').onclick = () => {
-    request('session.new').catch(error => failure(`新建失败：${error.message || error.code}`));
+  restoreDraftButton.onclick = () => {
+    if (!state.drafts.length || composing) return;
+    if (input.value) {
+      draftNote.textContent = '请先处理当前输入，再取回保留的原文';
+      input.focus();
+      return;
+    }
+    input.value = state.drafts.shift().draft;
+    updateDraftNote();
+    input.focus();
+  };
+
+  sendButton.onclick = sendMessage;
+  cancelButton.onclick = () => {
+    request(state.connection, 'run.cancel', {}, frame => { if (!frame.ok) failure('取消失败'); });
+  };
+  newButton.onclick = () => {
+    request(state.connection, 'session.new', {}, frame => { if (!frame.ok) failure('新建失败'); });
   };
   sessionsEl.onchange = () => {
-    request('session.open', { id: sessionsEl.value })
-      .catch(error => failure(`切换失败：${error.message || error.code}`));
+    request(state.connection, 'session.open', { id: sessionsEl.value }, frame => {
+      if (frame.ok) return;
+      sessionsEl.value = state.activeSession;
+      failure('切换失败');
+    });
   };
-  input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
+  input.addEventListener('compositionstart', () => { composing = true; });
+  input.addEventListener('compositionend', () => { composing = false; });
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.shiftKey && !composing && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       sendMessage();
     }
   });
 
-  connect();
+  showPairing('请输入设备令牌');
 })();
 </script>
 </body>

@@ -107,7 +107,7 @@
 
 | op                   | params                                         | 时机                                     |
 | -------------------- | ---------------------------------------------- | ---------------------------------------- |
-| `transcript.reset`   | `{ session_id, entries, streaming }`           | 连接后、会话切换 / 恢复                  |
+| `transcript.reset`   | `{ session_id, entries, streaming, context? }` | 连接后、会话切换 / 恢复                  |
 | `message.appended`   | `{ role, text }`                               | 追加完整文本行（用户消息、兜底答复等）   |
 | `message.delta`      | `{ text }`                                     | 助手流式增量                             |
 | `message.completed`  | `{ text }`                                     | 一个记忆步骤完成；`text` 可为 `null`     |
@@ -119,10 +119,14 @@
 | `images.appended`    | `{ items: [{ path, caption }] }`               | 图片产出                                 |
 | `plan.appended`      | `{ text }`                                     | 计划文本                                 |
 | `status.changed`     | `{ status, activity }`                         | 会话状态或活动文案变化                   |
-| `usage.changed`      | `{ total, by_model }`                          | 用量累计或校准                           |
+| `usage.changed`      | `{ total, by_model, context? }`                | 用量累计或校准                           |
 | `sessions.changed`   | `{ summaries }`                                | 会话列表变化（保存、增删改、切换）       |
 | `state.changed`      | `{ state }`                                    | 模型选择、功能开关、授权、审核模式等变化 |
 | `shutdown`           | `{ reason }`                                   | 服务端主动停止（如用户关闭远程）         |
+
+连接建立时合成的 `transcript.reset` 与 `session.resume` 回退时推送的快照使用同一形状；
+`context` 只取自当前会话，切换会话后的快照必须携带新会话的 `session_id`。
+旧宿主省略该字段，客户端应保留原有显示而不是报错。
 
 ## 7. 数据类型
 
@@ -166,9 +170,36 @@
 ```json
 {
   "total": { "input": 12000, "output": 3400 },
-  "by_model": { "deepseek-chat": { "input": 12000, "output": 3400 } }
+  "by_model": { "deepseek-chat": { "input": 12000, "output": 3400 } },
+  "context": {
+    "session_id": "0a1b…",
+    "estimated_input": 18400,
+    "context_window": 131072,
+    "compact": "running"
+  }
 }
 ```
+
+`total` 与 `by_model` 始终是累计实耗；`context` 只是当前会话的估算投影，
+不得并入累计用量。`context` 为可选字段，旧宿主省略时客户端保持现有显示。
+
+**Context**（`context`；`transcript.reset` / `usage.changed` / `AppState.usage`）：
+
+```json
+{
+  "session_id": "0a1b…",
+  "estimated_input": 18400,
+  "context_window": 131072,
+  "compact": "running"
+}
+```
+
+- `session_id` 必填；客户端只接受与当前会话一致的上下文，服务端在快照边界
+  也会丢弃不一致的 `context`。
+- `estimated_input` / `context_window` 未知时省略；两者都是 **Token** 数。
+- `compact` 为可选压缩阶段：`pending` / `running` / `done` / `failed`。
+  客户端遇到未知阶段应降级显示，不得据此推断摘要内容。
+- 不携带草稿、摘要正文、原始步骤或新增目录授权。
 
 **AppState**（`state.get` / `Welcome.state` / `state.changed`）：
 
@@ -211,6 +242,9 @@
 9. `transcript.reset`：整体替换行列表与流式消息（`streaming` 为 `{ role, text }` 或 `null`，非空时恢复为打开中的流式消息），并将 `seq` 游标重置为该通知的 `seq`（连接时的快照水位或普通事件序号）。
 10. `status.changed` / `usage.changed` / `sessions.changed` / `state.changed`：覆盖对应状态槽。
 11. `seq` 去重：丢弃 `seq` 不大于游标的通知；游标由更大的 `seq` 与 `transcript.reset` 推进（见第 4 节）。
+12. `context`：只用于展示估算占用与压缩阶段；与当前会话不匹配时丢弃，
+    `transcript.reset` 切换会话时清空旧值，旧帧或未知值不阻止其余渲染。
+    估算绝不并入 `usage.total` / `by_model`。
 
 断线恢复：任意原因断开后退避重连，重新执行自 `hello` 起的全量同步；需要接续时随后可发送 `session.resume`，服务端可补齐则按原序号补发，否则推送快照。
 
@@ -247,6 +281,10 @@
 
 - 协议版本逐帧标记：每条消息的 `v` 是发送方的大版本号；接收方不支持时以 4409 关闭。校验在 `hello` 阶段完成，避免连接中途失效。
 - 新增字段：客户端必须忽略未知字段；服务端序列化保持「稳定字段名 + `snake_case`」。
+- `context` 是 0.3 新增的可选字段：旧客户端忽略它，旧宿主不发送它。
+  客户端按 `context.session_id` 拒绝对其它会话的应用，并在 `transcript.reset`
+  切换会话时先清空旧值；未知数值字段与未知压缩阶段都应降级而不是报错。
+  该字段只承载估算与阶段，`usage.total` / `by_model` 仍只累计实耗。
 - 新增操作：旧客户端收到未知 `op` 的失败响应（请求）或直接丢弃（通知）。
 - 枚举只增不改：废弃值保留序列化兼容。
 - 线格式的任何破坏性变更必须升 `/v2` 端点与协议版本号，`/v1` 保持可用。
@@ -289,7 +327,7 @@ Content-Type: multipart/form-data；字段 file 为文件内容
 C: { "v": 1, "id": 1, "op": "hello", "params": { "token": "…", "client": { "name": "web", "version": "1.0" } } }
 S: { "v": 1, "id": 1, "ok": true, "result": { "protocol": 1, "server": { "name": "haloeth", "version": "0.2.0", "platform": "windows" },
      "state": { "active_session_id": "s1", "status": "idle", "…": "…" }, "sessions": [ { "id": "s1", "title": "整理下载目录", "updated_at": 1730000000000, "message_count": 0 } ] } }
-S: { "v": 1, "seq": 0, "op": "transcript.reset", "params": { "session_id": "s1", "entries": [], "streaming": null } }
+S: { "v": 1, "seq": 0, "op": "transcript.reset", "params": { "session_id": "s1", "entries": [], "streaming": null, "context": { "session_id": "s1", "estimated_input": 500, "context_window": 128000 } } }
 
 C: { "v": 1, "id": 2, "op": "message.send", "params": { "text": "整理下载目录里的截图" } }
 S: { "v": 1, "id": 2, "ok": true, "result": {} }
@@ -311,7 +349,7 @@ S: { "v": 1, "seq": 12, "op": "message.delta", "params": { "text": "已整理完
 S: { "v": 1, "seq": 13, "op": "message.delta", "params": { "text": "共移动 12 张截图。" } }
 S: { "v": 1, "seq": 14, "op": "message.completed", "params": { "text": null } }
 S: { "v": 1, "seq": 15, "op": "status.changed", "params": { "status": "idle", "activity": null } }
-S: { "v": 1, "seq": 16, "op": "usage.changed", "params": { "total": { "input": 8100, "output": 900 }, "by_model": { "deepseek-chat": { "input": 8100, "output": 900 } } } }
+S: { "v": 1, "seq": 16, "op": "usage.changed", "params": { "total": { "input": 8100, "output": 900 }, "by_model": { "deepseek-chat": { "input": 8100, "output": 900 } }, "context": { "session_id": "s1", "estimated_input": 9200, "context_window": 128000, "compact": "done" } } }
 S: { "v": 1, "seq": 17, "op": "sessions.changed", "params": { "summaries": [ { "id": "s1", "title": "整理下载目录里的截图", "updated_at": 1730000060000, "message_count": 2 } ] } }
 ```
 

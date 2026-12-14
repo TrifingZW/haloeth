@@ -8,8 +8,8 @@
 use std::io::{BufRead, Write};
 
 use remote::proto::dto::{
-    ActivityStatusDto, AppStateDto, ApprovalDecisionDto, ChatRoleDto, RiskLevelDto,
-    SessionStatusDto, TranscriptEntryDto,
+    ActivityStatusDto, AppStateDto, ApprovalDecisionDto, ChatRoleDto, CompactStateDto, ContextDto,
+    RiskLevelDto, SessionStatusDto, TranscriptEntryDto,
 };
 use serde_json::json;
 
@@ -152,7 +152,10 @@ async fn run(options: Options) -> Result<(), remote::client::ClientError> {
             },
             "/state" => match client.request("state.get", json!({})).await {
                 Ok(value) => match serde_json::from_value::<AppStateDto>(value["state"].clone()) {
-                    Ok(state) => println!("{} · {}", state.title, status_label(state.status)),
+                    Ok(state) => {
+                        println!("{} · {}", state.title, status_label(state.status));
+                        print_context(state.usage.context.as_ref());
+                    }
                     Err(_) => println!("状态响应格式无效"),
                 },
                 Err(error) => println!("读取失败：{error}"),
@@ -210,6 +213,7 @@ fn print_notification(notification: &remote::Notification) {
                     println!("[审批] {}：/approve {} 或 /deny {}", card.title, card.id, card.id);
                 }
             }
+            print_context(reset.context.as_ref());
         }
         Notification::MessageAppended(appended) => {
             println!("\n{}：{}", role_label(appended.role), appended.text)
@@ -279,13 +283,15 @@ fn print_notification(notification: &remote::Notification) {
                 .unwrap_or_default()
         ),
         Notification::UsageChanged(usage) => {
-            println!("[用量] 输入 {} / 输出 {}", usage.total.input, usage.total.output)
+            println!("[用量] 输入 {} / 输出 {}", usage.total.input, usage.total.output);
+            print_context(usage.context.as_ref());
         }
         Notification::SessionsChanged(sessions) => {
             println!("[会话列表] {} 个", sessions.summaries.len())
         }
         Notification::StateChanged(state) => {
-            println!("[状态] {} · {}", state.state.title, status_label(state.state.status))
+            println!("[状态] {} · {}", state.state.title, status_label(state.state.status));
+            print_context(state.state.usage.context.as_ref());
         }
         Notification::Shutdown(shutdown) => println!("[服务] 已停止：{}", shutdown.reason),
     }
@@ -296,6 +302,36 @@ fn decision_label(decision: ApprovalDecisionDto) -> &'static str {
         ApprovalDecisionDto::AllowOnce => "允许一次",
         ApprovalDecisionDto::AllowAlways => "始终允许",
         ApprovalDecisionDto::Deny => "拒绝",
+    }
+}
+
+/// 打印新增的上下文投影；旧帧没有该字段时不输出。
+fn print_context(context: Option<&ContextDto>) {
+    let Some(context) = context else {
+        return;
+    };
+    let mut parts = Vec::new();
+    if let Some(estimated) = context.estimated_input {
+        parts.push(format!("估算 {estimated}"));
+    }
+    if let Some(window) = context.context_window {
+        parts.push(format!("窗口 {window}"));
+    }
+    if let Some(compact) = context.compact {
+        parts.push(format!("压缩 {}", compact_label(compact)));
+    }
+    if !parts.is_empty() {
+        println!("[上下文] {} · {}", context.session_id, parts.join(" · "));
+    }
+}
+
+fn compact_label(state: CompactStateDto) -> &'static str {
+    match state {
+        CompactStateDto::Pending => "等待",
+        CompactStateDto::Running => "进行中",
+        CompactStateDto::Done => "完成",
+        CompactStateDto::Failed => "失败",
+        CompactStateDto::Unknown => "未知",
     }
 }
 

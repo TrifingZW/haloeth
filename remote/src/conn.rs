@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::host::{DeviceAuthorization, Published};
-use crate::proto::dto::SnapshotDto;
+use crate::proto::dto::{ContextDto, SnapshotDto};
 use crate::proto::{
     Command, HelloParams, MAX_FRAME_BYTES, NotificationFrame, PROTOCOL_VERSION, RequestFrame,
     ResponseFrame, TranscriptReset,
@@ -94,12 +94,14 @@ pub(crate) async fn handle(
             return;
         }
     };
+    let context = current_context(&snapshot);
     let reset = NotificationFrame::new(
         snapshot.watermark,
         &crate::proto::Notification::TranscriptReset(TranscriptReset {
             session_id: snapshot.session_id,
             entries: snapshot.entries,
             streaming: snapshot.streaming,
+            context,
         }),
     );
     if !confirm_authorization(&mut sink, &state, &authorization).await
@@ -420,12 +422,14 @@ async fn write_replay(
         let Ok(snapshot) = serde_json::from_value::<SnapshotDto>(snapshot) else {
             return false;
         };
+        let context = current_context(&snapshot);
         let reset = NotificationFrame::new(
             snapshot.watermark,
             &crate::proto::Notification::TranscriptReset(TranscriptReset {
                 session_id: snapshot.session_id,
                 entries: snapshot.entries,
                 streaming: snapshot.streaming,
+                context,
             }),
         );
         if !confirm_authorization(sink, state, authorization).await
@@ -436,6 +440,11 @@ async fn write_replay(
     }
     confirm_authorization(sink, state, authorization).await
         && send_json(sink, &ResponseFrame::ok(id, json!({}))).await
+}
+
+/// 快照上下文只属于快照声明的会话；不匹配时整段丢弃，避免旧连接串读。
+fn current_context(snapshot: &SnapshotDto) -> Option<ContextDto> {
+    snapshot.context.clone().filter(|context| context.session_id == snapshot.session_id)
 }
 
 /// 发送数据前复核设备授权；撤销后关闭连接。
@@ -501,5 +510,29 @@ impl ConnectionGuard {
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_context_must_belong_to_the_snapshot_session() {
+        let mut snapshot = SnapshotDto {
+            session_id: "s1".into(),
+            entries: Vec::new(),
+            streaming: None,
+            context: Some(ContextDto {
+                session_id: "s2".into(),
+                estimated_input: Some(1),
+                context_window: None,
+                compact: None,
+            }),
+            watermark: 0,
+        };
+        assert!(current_context(&snapshot).is_none(), "异会话上下文必须被拒绝");
+        snapshot.context.as_mut().expect("上下文").session_id = "s1".into();
+        assert_eq!(current_context(&snapshot).expect("同会话上下文").session_id, "s1");
     }
 }
